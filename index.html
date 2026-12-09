@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#121216">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Pure Vox">
+  <title>Pure Vox</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Pure Vox</h1>
+    <span id="level" class="muted">— dBFS</span>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="meter"><div id="meter-fill"></div></div>
+      <div class="row">
+        <button id="measure">Measure room</button>
+        <span id="room-status" class="muted grow">Not measured: taken from the pauses in your take.</span>
+      </div>
+      <div class="row">
+        <button id="record" class="record">● Record</button>
+        <span id="timer" class="timer">00:00.0</span>
+        <label class="button flat" for="open-file">Open a file…</label>
+        <input id="open-file" type="file" accept="audio/*,.wav,.m4a,.mp3,.aac,.caf" hidden>
+      </div>
+      <details id="takes-box">
+        <summary>Takes <span id="takes-count" class="muted"></span></summary>
+        <ul id="takes" class="takes"></ul>
+        <p class="muted small">Every take is kept untouched on this phone, so you can come back to it.</p>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>Frequency content</h2>
+      <canvas id="graph"></canvas>
+      <div class="legend">
+        <span><i style="background:var(--room)"></i>Room</span>
+        <span><i style="background:var(--original)"></i>Original</span>
+        <span><i style="background:var(--cleaned)"></i>Original − Room</span>
+        <span><i style="background:var(--reference)"></i>Reference</span>
+        <span><i style="background:var(--output)"></i>Result</span>
+      </div>
+    </section>
+
+    <section class="card" id="layers"></section>
+
+    <section class="card" id="polish">
+      <h2>Polish</h2>
+    </section>
+
+    <p id="status" class="status muted">Record a take or open a file to start.</p>
+  </main>
+
+  <footer class="bar">
+    <button id="play" class="primary-outline">▶ Play</button>
+    <div class="vol">
+      <span class="muted small">Volume <b id="gain-label">0 dB</b></span>
+      <input id="gain" type="range" min="-12" max="24" step="1" value="0">
+    </div>
+    <button id="reset" class="flat">Reset</button>
+    <button id="export" class="primary">Export</button>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
