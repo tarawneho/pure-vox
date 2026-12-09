@@ -323,6 +323,7 @@ worker.onmessage = (event) => {
 
 function renderDone(result) {
   state.result = result;
+  followNewMix();
   drawGraph();
   const seconds = result.output.length / result.sr;
   const parts = [`${state.take.name} · ${seconds.toFixed(1)} s · peak ${result.peak.toFixed(1)} dBFS`];
@@ -660,27 +661,45 @@ function layerAudio(key) {
   return [state.result[key], state.result.sr];
 }
 
-function togglePlay(key) {
-  const was = state.playing?.key;
-  stopPlayback();
-  if (was === key || state.mic) return;
+/** Start `key` playing from `offset` seconds; false if there is nothing (left) to play. */
+function startSource(key, offset = 0) {
   const layer = layerAudio(key);
-  if (!layer || !layer[0].length) return;
+  if (!layer || !layer[0].length) return false;
+  const [audio, sr] = layer;
+  if (offset >= audio.length / sr) return false;
   const ac = audioContext();
   setAudioSession('playback');
-  const [audio, sr] = layer;
   const buffer = ac.createBuffer(1, audio.length, sr);
   buffer.copyToChannel(audio, 0);
   const source = ac.createBufferSource();
   source.buffer = buffer;
   source.connect(ac.destination);
   source.onended = () => { if (state.playing?.source === source) stopPlayback(); };
-  source.start();
-  state.playing = { key, source };
+  source.start(0, Math.max(0, offset));
+  state.playing = { key, source, startedAt: ac.currentTime - offset };
+  return true;
+}
+
+function togglePlay(key) {
+  const was = state.playing?.key;
+  stopPlayback();
+  if (was === key || state.mic) return;
+  if (!startSource(key)) return;
   const btn = key === 'output' ? $('play') : playButtons[key];
   btn.textContent = '■';
   if (key === 'output') btn.textContent = '■ Stop';
   btn.classList.add('on');
+}
+
+/** A new mix arrived while playing: carry on from the same moment in the new audio, so every
+ *  slider (gate and reverb too) is heard as it moves, not only after Stop and Play. */
+function followNewMix() {
+  const p = state.playing;
+  if (!p || p.key === 'reference') return; // the reference doesn't change with the mix
+  const offset = audioContext().currentTime - p.startedAt;
+  p.source.onended = null;
+  try { p.source.stop(); } catch { /* already ended */ }
+  if (!startSource(p.key, offset)) { state.playing = p; stopPlayback(); }
 }
 
 function stopPlayback() {
