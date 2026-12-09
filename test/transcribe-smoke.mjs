@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { MODEL, PIPELINE_OPTIONS, CALL_OPTIONS, WHISPER_SR, tidyText, detectLanguage, transcribeAudio } from '../transcript.js';
+import { MODELS, pipelineOptions, CALL_OPTIONS, WHISPER_SR, tidyText, detectLanguage, transcribeAudio } from '../transcript.js';
 
 const dir = process.env.TRANSFORMERS_DIR;
 if (!dir) { console.log('SKIP  set TRANSFORMERS_DIR to run the smoke test'); process.exit(0); }
@@ -38,7 +38,7 @@ const audio = speak('The quick brown fox jumps over the lazy dog.');
 const german = speak('Guten Morgen, heute ist ein schöner Tag und wir gehen in den Park.', 'Anna');
 const arabic = speak('صباح الخير، اليوم يوم جميل ونحن ذاهبون إلى الحديقة.', 'Majed');
 
-const asr = await pipeline('automatic-speech-recognition', MODEL.id, { ...PIPELINE_OPTIONS, device: 'cpu' });
+const asr = await pipeline('automatic-speech-recognition', MODELS.fast.id, { ...pipelineOptions(MODELS.fast), device: 'cpu' });
 const t0 = Date.now();
 const out = await asr(audio, CALL_OPTIONS(''));
 const text = tidyText(out.text).toLowerCase();
@@ -75,3 +75,10 @@ const roomText = await transcribeAudio(asr, Tensor, room, '', () => {});
 console.log(`room noise: "${roomText}"`);
 assert.equal(roomText, '', 'made-up text on room noise');
 console.log('PASS  chunks with progress; silence and room noise give no text');
+
+// Accurate: the bigger model loads with the same setup and transcribes too
+const accurate = await pipeline('automatic-speech-recognition', MODELS.accurate.id, { ...pipelineOptions(MODELS.accurate), device: 'cpu' });
+const acc = await transcribeAudio(accurate, Tensor, german, '', () => {});
+console.log(`accurate german: "${acc}"`);
+assert.ok(acc.toLowerCase().includes('guten morgen'), 'Accurate model failed');
+console.log('PASS  Accurate model (whisper-small) works');

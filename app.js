@@ -2,7 +2,7 @@
 // Nothing is processed automatically and nothing is added to the voice; with the
 // defaults the result is the original minus the room noise at the original level.
 import { DEFAULT_SETTINGS, MIN_HZ, MAX_HZ, dbfs } from './dsp.js';
-import { LANGUAGES, transcriptFilename, friendlyError } from './transcript.js';
+import { LANGUAGES, QUALITIES, transcriptFilename, friendlyError } from './transcript.js';
 
 const $ = (id) => document.getElementById(id);
 const CALIBRATION_SECONDS = 12;
@@ -806,15 +806,18 @@ transcriptBox.addEventListener('input', () => {
 transcriptBox.addEventListener('change', flushTranscript);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushTranscript(); });
 
-{
-  const select = $('language');
-  select.innerHTML = LANGUAGES.map(([code, label]) => `<option value="${code}">${label}</option>`).join('');
-  try { select.value = localStorage.getItem('purevox.language') ?? ''; } catch { /* private mode */ }
-  if (select.selectedIndex < 0) select.value = '';
+// a picker filled from [value, label] pairs, remembered on this device
+function rememberedSelect(id, options, key) {
+  const select = $(id);
+  select.innerHTML = options.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
+  try { select.value = localStorage.getItem(key) ?? options[0][0]; } catch { /* private mode */ }
+  if (select.selectedIndex < 0) select.value = options[0][0];
   select.addEventListener('change', () => {
-    try { localStorage.setItem('purevox.language', select.value); } catch { /* private mode */ }
+    try { localStorage.setItem(key, select.value); } catch { /* private mode */ }
   });
 }
+rememberedSelect('language', LANGUAGES, 'purevox.language');
+rememberedSelect('quality', QUALITIES, 'purevox.quality');
 
 function onTranscriber(event) {
   const msg = event.data;
@@ -866,7 +869,7 @@ $('transcribe').addEventListener('click', () => {
   transcriber.job = { id: `${Date.now()}`, takeId: take.id, takeName: take.name };
   const audio = take.audio.slice(); // the worker resamples it to 16 kHz
   transcriber.worker.postMessage(
-    { type: 'transcribe', id: transcriber.job.id, audio, sr: take.sr, language: $('language').value },
+    { type: 'transcribe', id: transcriber.job.id, audio, sr: take.sr, language: $('language').value, quality: $('quality').value },
     [audio.buffer],
   );
   transcriptStatus('Getting ready…');

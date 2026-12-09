@@ -3,7 +3,14 @@
 import { firwin2, convolveSame } from './dsp.js';
 
 export const WHISPER_SR = 16000;
-export const MODEL = { id: 'onnx-community/whisper-base', dtype: 'q8', sizeMB: 77 };
+// Fast: Whisper base (multilingual). Accurate: Whisper small, clearly better on accents and
+// other languages, but a bigger one-time download and about 2-3x slower.
+export const MODELS = {
+  fast: { id: 'onnx-community/whisper-base', dtype: 'q8', sizeMB: 77 },
+  accurate: { id: 'onnx-community/whisper-small', dtype: 'q8', sizeMB: 249 },
+};
+export const QUALITIES = [['fast', 'Fast'], ['accurate', 'Accurate']];
+export const modelFor = (quality) => MODELS[quality] ?? MODELS.fast;
 // transformers.js 4.3.2 (dist/transformers.min.js, self-contained). The service worker keeps
 // a copy (sw.js LIBRARY: keep the two in step) so transcription works offline; the library
 // fetches its WASM runtime from jsDelivr once and caches it with the model.
@@ -13,7 +20,7 @@ export const NO_SPEECH = 0.6;        // Whisper's own "no speech" probability ab
 const SILENCE = 10 ** (-50 / 20);    // peak below -50 dBFS: nothing to transcribe
 
 // the same setup on the phone and in the smoke test (the caller adds `device`)
-export const PIPELINE_OPTIONS = { dtype: MODEL.dtype };
+export const pipelineOptions = (model) => ({ dtype: model.dtype });
 export const CALL_OPTIONS = (language) => ({
   chunk_length_s: 30, stride_length_s: 5, task: 'transcribe', return_timestamps: false,
   ...(language ? { language } : {}),

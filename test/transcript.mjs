@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
   toWhisperInput, transcriptFilename, tidyText, LANGUAGES, WHISPER_SR, TRANSFORMERS_URL,
-  chunkBounds, isSilent, friendlyError,
+  chunkBounds, isSilent, friendlyError, MODELS, QUALITIES, modelFor,
 } from '../transcript.js';
 
 const mobile = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -143,6 +143,15 @@ const tests = {
     await done;
     const version = readFileSync(join(mobile, 'sw.js'), 'utf8').match(/VERSION = '([^']+)'/)[1];
     assert.deepEqual(deleted.sort(), ['purevox-1', 'purevox-2'].filter((k) => k !== version));
+  },
+  'offers Fast and Accurate models, Fast by default': () => {
+    assert.deepEqual(QUALITIES, [['fast', 'Fast'], ['accurate', 'Accurate']]);
+    assert.equal(MODELS.fast.id, 'onnx-community/whisper-base');
+    assert.equal(MODELS.accurate.id, 'onnx-community/whisper-small');
+    assert.equal(MODELS.accurate.sizeMB, 249);
+    assert.equal(modelFor('accurate'), MODELS.accurate);
+    assert.equal(modelFor('nonsense'), MODELS.fast);
+    assert.equal(modelFor(undefined), MODELS.fast);
   },
   'offers Auto first': () => {
     assert.deepEqual(LANGUAGES[0], ['', 'Auto']);
