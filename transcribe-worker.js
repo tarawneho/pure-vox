@@ -3,11 +3,11 @@
 // and the model are downloaded (once; the browser keeps them).
 //
 // in:  { type: 'transcribe', id, audio /* mono Float32Array */, sr, language /* '' = auto */ }
-// out: { type: 'download', loadedMB, totalMB } | { type: 'working', id }
+// out: { type: 'download', loadedMB, totalMB } | { type: 'working', id } | { type: 'progress', id, done, total }
 //      { type: 'done', id, text } | { type: 'error', id, message }
-import {
-  MODEL, TRANSFORMERS_URL, PIPELINE_OPTIONS, CALL_OPTIONS, tidyText, detectLanguage, toWhisperInput,
-} from './transcript.js';
+// After an error the page ends this worker and starts a new one, so a failed download or a
+// half-built model is never reused.
+import { MODEL, TRANSFORMERS_URL, PIPELINE_OPTIONS, toWhisperInput, transcribeAudio } from './transcript.js';
 
 let lib = null;
 let asr = null;
@@ -15,7 +15,7 @@ let queue = Promise.resolve();
 
 async function load() {
   if (asr) return asr;
-  lib ??= await import(TRANSFORMERS_URL);
+  lib ??= await import(new URL(TRANSFORMERS_URL, import.meta.url).href);
   lib.env.allowLocalModels = false; // models come from the Hugging Face hub, not this site
   const files = new Map(); // file -> { loaded, total }
   let last = 0;
@@ -38,16 +38,17 @@ async function load() {
   return asr;
 }
 
-async function transcribe({ id, audio: original, sr, language }) {
+async function transcribe(msg) {
+  const { id, sr, language } = msg;
   try {
-    const audio = toWhisperInput(original, sr);
+    const audio = toWhisperInput(msg.audio, sr);
+    msg.audio = null; // let the full-rate copy go before the model takes its memory
     const model = await load();
     self.postMessage({ type: 'working', id });
-    const lang = language || await detectLanguage(model, audio, lib.Tensor);
-    const out = await model(audio, CALL_OPTIONS(lang));
-    self.postMessage({ type: 'done', id, text: tidyText(out.text ?? '') });
+    const text = await transcribeAudio(model, lib.Tensor, audio, language,
+      (done, total) => self.postMessage({ type: 'progress', id, done, total }));
+    self.postMessage({ type: 'done', id, text });
   } catch (err) {
-    asr = null; // a failed download or load is tried again next time
     self.postMessage({ type: 'error', id, message: err?.message || String(err) });
   }
 }

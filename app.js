@@ -2,7 +2,7 @@
 // Nothing is processed automatically and nothing is added to the voice; with the
 // defaults the result is the original minus the room noise at the original level.
 import { DEFAULT_SETTINGS, MIN_HZ, MAX_HZ, dbfs } from './dsp.js';
-import { LANGUAGES, transcriptFilename } from './transcript.js';
+import { LANGUAGES, transcriptFilename, friendlyError } from './transcript.js';
 
 const $ = (id) => document.getElementById(id);
 const CALIBRATION_SECONDS = 12;
@@ -805,12 +805,17 @@ function onTranscriber(event) {
   }
   if (!job || msg.id !== job.id) return;
   if (msg.type === 'working') {
-    transcriptStatus('Transcribing… this can take a minute.');
+    transcriptStatus(`Transcribing ${job.takeName}… this can take a minute.`);
+    return;
+  }
+  if (msg.type === 'progress') {
+    if (msg.done < msg.total) transcriptStatus(`Transcribing ${job.takeName}… ${Math.round((100 * msg.done) / msg.total)}%`);
     return;
   }
   transcriber.job = null;
   if (msg.type === 'error') {
-    transcriptStatus(`Couldn't transcribe: ${msg.message}`, true);
+    stopTranscriber(); // a fresh worker next time: never reuse a failed download or model
+    transcriptStatus(friendlyError(msg.message), true);
   } else {
     saveTranscript(job.takeId, msg.text);
     const here = transcriptBox.dataset.takeId === job.takeId;
@@ -821,6 +826,11 @@ function onTranscriber(event) {
   syncButtons();
 }
 
+function stopTranscriber() {
+  transcriber.worker?.terminate(); // frees its memory (the model) at once
+  transcriber.worker = null;
+}
+
 $('transcribe').addEventListener('click', () => {
   const take = state.take;
   if (!take || transcriber.job) return;
@@ -829,7 +839,7 @@ $('transcribe').addEventListener('click', () => {
     transcriber.worker.onmessage = onTranscriber;
     transcriber.worker.onerror = (e) => {
       e.preventDefault?.();
-      transcriber.worker = null;
+      stopTranscriber();
       if (transcriber.job) onTranscriber({ data: { type: 'error', id: transcriber.job.id, message: e.message || 'the speech engine stopped' } });
     };
   }

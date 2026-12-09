@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { MODEL, PIPELINE_OPTIONS, CALL_OPTIONS, WHISPER_SR, tidyText, detectLanguage } from '../transcript.js';
+import { MODEL, PIPELINE_OPTIONS, CALL_OPTIONS, WHISPER_SR, tidyText, detectLanguage, transcribeAudio } from '../transcript.js';
 
 const dir = process.env.TRANSFORMERS_DIR;
 if (!dir) { console.log('SKIP  set TRANSFORMERS_DIR to run the smoke test'); process.exit(0); }
@@ -57,3 +57,21 @@ const de = await asr(german, CALL_OPTIONS(await detectLanguage(asr, german, Tens
 console.log(`german: "${tidyText(de.text)}"`);
 assert.ok(tidyText(de.text).toLowerCase().includes('morgen'), 'German not transcribed as German');
 console.log('PASS  detects the language (en, de, ar)');
+
+// the worker's whole path: chunks with progress, silence and room noise give nothing
+const gap = new Float32Array(WHISPER_SR * 25);
+const long = new Float32Array(audio.length + gap.length + german.length);
+long.set(audio); long.set(gap, audio.length); long.set(german, audio.length + gap.length);
+const steps = [];
+const both = await transcribeAudio(asr, Tensor, long, '', (done, total) => steps.push(`${done}/${total}`));
+console.log(`long: "${both}" progress ${steps.join(' ')}`);
+assert.ok(steps.length >= 2 && steps.at(-1).split('/')[0] === steps.at(-1).split('/')[1], 'no progress over chunks');
+assert.ok(both.toLowerCase().includes('lazy dog'), 'first part missing');
+assert.ok(both.toLowerCase().includes('guten morgen'), 'second part missing or translated');
+assert.equal(await transcribeAudio(asr, Tensor, new Float32Array(WHISPER_SR * 3), '', () => {}), '');
+let seed = 7;
+const room = Float32Array.from({ length: WHISPER_SR * 4 }, () => 0.02 * (((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648) * 2 - 1));
+const roomText = await transcribeAudio(asr, Tensor, room, '', () => {});
+console.log(`room noise: "${roomText}"`);
+assert.equal(roomText, '', 'made-up text on room noise');
+console.log('PASS  chunks with progress; silence and room noise give no text');
