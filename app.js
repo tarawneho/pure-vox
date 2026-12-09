@@ -222,7 +222,8 @@ function effect(name, hint, sliders) {
   box.innerHTML = `<div class="layer-head"><div class="titles"><div class="layer-name">${name}</div><div class="layer-hint">${hint}</div></div></div>`;
   for (const s of sliders) {
     const sl = slider({ ...s, color: COLORS.polish, onInput: settingsChanged });
-    fx[s.key] = { ...sl, def: s.value };
+    // keep the slider object itself: spreading it would freeze its live `value` getter at the start value
+    fx[s.key] = Object.assign(sl, { def: s.value });
     box.append(ctlRow(s.caption, sl.input, sl.label));
   }
   $('polish').append(box);

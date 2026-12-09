@@ -1,6 +1,6 @@
 // Offline support: the app shell is cached, so Pure Vox opens without a connection.
 // Bump VERSION whenever a file changes so phones pick up the new one.
-const VERSION = 'purevox-4';
+const VERSION = 'purevox-5';
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'dsp.js', 'worker.js', 'recorder-worklet.js',
   'transcript.js', 'transcribe-worker.js',
