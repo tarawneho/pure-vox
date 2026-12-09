@@ -2,6 +2,7 @@
 // Nothing is processed automatically and nothing is added to the voice; with the
 // defaults the result is the original minus the room noise at the original level.
 import { DEFAULT_SETTINGS, MIN_HZ, MAX_HZ, dbfs } from './dsp.js';
+import { LANGUAGES, transcriptFilename } from './transcript.js';
 
 const $ = (id) => document.getElementById(id);
 const CALIBRATION_SECONDS = 12;
@@ -74,6 +75,10 @@ function setAudioSession(type) {
 }
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+// speech to text runs in its own worker, started on first use (see "transcript" below)
+const transcriber = { worker: null, job: null }; // job: {id, takeId, takeName}
+const transcriptBox = $('transcript');
+let transcriptTimer = null;
 
 // ---------------------------------------------------------------------------
 // controls
@@ -591,6 +596,7 @@ function loadTake(take) {
   worker.postMessage({ type: 'room', room: take.room });
   sendReference();
   showRoomStatus(take.room ? { audio: take.room } : null);
+  showTranscript(take);
   localStorage.setItem('purevox.current', take.id);
   status(`Processing ${take.name}…`);
   highlightCurrent();
@@ -626,6 +632,7 @@ async function refreshTakes() {
       await deleteTake(t.id);
       if (state.take?.id === t.id) {
         state.take = null; state.result = null; drawGraph(); status('Record a take or open a file to start.');
+        transcriptBox.dataset.dirty = ''; showTranscript(null);
       }
       refreshTakes();
       syncButtons();
@@ -703,26 +710,156 @@ async function shareWav(audio, sr, filename) {
   status('Preparing the WAV…');
   const wav = await encode(audio, sr);
   const file = new File([wav], filename.replace(/[\\/:*?"<>|]/g, '-'), { type: 'audio/wav' });
+  const how = await shareFile(file);
+  status(how ? `${how} ${file.name} · 24-bit ${sr} Hz` : 'Export cancelled.');
+}
+
+/** Share sheet when the phone offers it, else a download. Returns 'Shared', 'Saved' or null (cancelled). */
+async function shareFile(file) {
   try {
     if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ files: [file], title: filename });
-      status(`Shared ${file.name} · 24-bit ${sr} Hz`);
-      return;
+      await navigator.share({ files: [file], title: file.name });
+      return 'Shared';
     }
   } catch (err) {
-    if (err?.name === 'AbortError') { status('Export cancelled.'); return; }
+    if (err?.name === 'AbortError') return null;
   }
   const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url; a.download = file.name;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-  status(`Saved ${file.name} · 24-bit ${sr} Hz`);
+  return 'Saved';
 }
 
 $('export').addEventListener('click', () => {
   if (!state.result || state.busy) return;
   shareWav(state.result.output.slice(), state.result.sr, `${state.take.name} clean.wav`);
+});
+
+// ---------------------------------------------------------------------------
+// transcript: Whisper on the phone (transcribe-worker.js); kept on the take's record
+// ---------------------------------------------------------------------------
+function transcriptStatus(text, error = false) {
+  const el = $('transcript-status');
+  el.textContent = text;
+  el.classList.toggle('error', error);
+}
+
+async function saveTranscript(id, text) {
+  const meta = await idb('takes', 'readonly', (s) => s.get(id));
+  if (!meta) return; // deleted meanwhile
+  if (text) meta.transcript = text; else delete meta.transcript;
+  await idb('takes', 'readwrite', (s) => s.put(meta));
+  // the loaded take is written back whole by other code (room measurement), so keep it in step
+  if (state.take?.id === id) {
+    if (text) state.take.transcript = text; else delete state.take.transcript;
+  }
+}
+
+// edits are saved shortly after typing stops, and before the take changes or the app hides
+function flushTranscript() {
+  clearTimeout(transcriptTimer);
+  transcriptTimer = null;
+  const id = transcriptBox.dataset.takeId;
+  if (!id || transcriptBox.dataset.dirty !== '1') return;
+  transcriptBox.dataset.dirty = '';
+  saveTranscript(id, transcriptBox.value.trim() ? transcriptBox.value : '');
+}
+
+function showTranscript(take) {
+  // reopening the same take: keep what was just typed (it is being saved)
+  const keep = take && take.id === transcriptBox.dataset.takeId && transcriptBox.dataset.dirty === '1';
+  flushTranscript();
+  if (!keep) transcriptBox.value = take?.transcript ?? '';
+  transcriptBox.dataset.takeId = take?.id ?? '';
+  if (!transcriber.job) transcriptStatus('');
+  syncButtons();
+}
+
+transcriptBox.addEventListener('input', () => {
+  transcriptBox.dataset.dirty = '1';
+  clearTimeout(transcriptTimer);
+  transcriptTimer = setTimeout(flushTranscript, 500);
+  syncButtons();
+});
+transcriptBox.addEventListener('change', flushTranscript);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushTranscript(); });
+
+{
+  const select = $('language');
+  select.innerHTML = LANGUAGES.map(([code, label]) => `<option value="${code}">${label}</option>`).join('');
+  try { select.value = localStorage.getItem('purevox.language') ?? ''; } catch { /* private mode */ }
+  if (select.selectedIndex < 0) select.value = '';
+  select.addEventListener('change', () => {
+    try { localStorage.setItem('purevox.language', select.value); } catch { /* private mode */ }
+  });
+}
+
+function onTranscriber(event) {
+  const msg = event.data;
+  const job = transcriber.job;
+  if (msg.type === 'download') {
+    transcriptStatus(`Downloading the speech model… ${msg.loadedMB} / ${msg.totalMB} MB (once only)`);
+    return;
+  }
+  if (!job || msg.id !== job.id) return;
+  if (msg.type === 'working') {
+    transcriptStatus('Transcribing… this can take a minute.');
+    return;
+  }
+  transcriber.job = null;
+  if (msg.type === 'error') {
+    transcriptStatus(`Couldn't transcribe: ${msg.message}`, true);
+  } else {
+    saveTranscript(job.takeId, msg.text);
+    const here = transcriptBox.dataset.takeId === job.takeId;
+    if (here) { transcriptBox.value = msg.text; transcriptBox.dataset.dirty = ''; clearTimeout(transcriptTimer); }
+    if (!msg.text) transcriptStatus('No speech found.');
+    else transcriptStatus(here ? '' : `Transcribed ${job.takeName}.`);
+  }
+  syncButtons();
+}
+
+$('transcribe').addEventListener('click', () => {
+  const take = state.take;
+  if (!take || transcriber.job) return;
+  if (!transcriber.worker) {
+    transcriber.worker = new Worker(new URL('./transcribe-worker.js', import.meta.url), { type: 'module' });
+    transcriber.worker.onmessage = onTranscriber;
+    transcriber.worker.onerror = (e) => {
+      e.preventDefault?.();
+      transcriber.worker = null;
+      if (transcriber.job) onTranscriber({ data: { type: 'error', id: transcriber.job.id, message: e.message || 'the speech engine stopped' } });
+    };
+  }
+  transcriber.job = { id: `${Date.now()}`, takeId: take.id, takeName: take.name };
+  const audio = take.audio.slice(); // the worker resamples it to 16 kHz
+  transcriber.worker.postMessage(
+    { type: 'transcribe', id: transcriber.job.id, audio, sr: take.sr, language: $('language').value },
+    [audio.buffer],
+  );
+  transcriptStatus('Getting ready…');
+  syncButtons();
+});
+
+$('copy-transcript').addEventListener('click', async () => {
+  const text = transcriptBox.value;
+  try {
+    await navigator.clipboard.writeText(text);
+    transcriptStatus('Copied.');
+  } catch {
+    transcriptBox.focus();
+    transcriptBox.select();
+    transcriptStatus(document.execCommand?.('copy') ? 'Copied.' : 'Select the text and copy it.');
+  }
+});
+
+$('save-transcript').addEventListener('click', async () => {
+  const name = state.take?.name ?? 'Pure Vox';
+  const file = new File([transcriptBox.value], transcriptFilename(name), { type: 'text/plain' });
+  const how = await shareFile(file);
+  transcriptStatus(how ? `${how} ${file.name}` : 'Save cancelled.');
 });
 
 // ---------------------------------------------------------------------------
@@ -740,6 +877,10 @@ function syncButtons() {
   recordBtn.disabled = micBusy && state.mic.mode !== 'record';
   $('export').disabled = !state.result || micBusy;
   $('play').disabled = !state.result || micBusy;
+  $('transcribe').disabled = !state.take || !!transcriber.job;
+  const noText = !transcriptBox.value.trim();
+  $('copy-transcript').disabled = noText;
+  $('save-transcript').disabled = noText;
   const hasRef = !!state.reference;
   rows.reference.amount.input.disabled = !hasRef;
   rows.reference.range.setEnabled(hasRef);

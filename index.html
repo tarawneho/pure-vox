@@ -58,6 +58,23 @@
       <h2>Polish</h2>
     </section>
 
+    <section class="card" id="transcript-card">
+      <h2>Transcript</h2>
+      <div class="row">
+        <button id="transcribe">Transcribe</button>
+        <label class="lang muted small">Language
+          <select id="language" aria-label="Language of the take"></select>
+        </label>
+      </div>
+      <p id="transcript-status" class="muted small"></p>
+      <textarea id="transcript" rows="6" placeholder="Transcribe a take to see its text here."></textarea>
+      <div class="row">
+        <button id="copy-transcript" class="flat">Copy</button>
+        <button id="save-transcript" class="flat">Save</button>
+        <span class="muted small grow">Runs on this phone; nothing is uploaded.</span>
+      </div>
+    </section>
+
     <p id="status" class="status muted">Record a take or open a file to start.</p>
   </main>
 

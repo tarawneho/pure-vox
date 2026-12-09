@@ -123,6 +123,20 @@ input[type=range]:disabled { opacity: 0.35; }
 }
 .range.disabled { opacity: 0.35; }
 
+.lang { display: inline-flex; align-items: center; gap: 8px; }
+select {
+  appearance: none; border: 0; border-radius: 10px; background: #2c2c34; color: var(--text);
+  font: inherit; font-size: 16px; padding: 10px 12px; min-height: 44px;
+}
+#transcript-status { margin: 10px 0 6px; min-height: 1.4em; }
+#transcript-status.error { color: var(--reference); }
+#transcript {
+  width: 100%; resize: vertical; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--bg); color: var(--text); padding: 10px 12px;
+  font: 16px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-user-select: text; user-select: text;
+}
+#transcript:focus, select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .status { padding: 0 6px; font-size: 13px; min-height: 2.6em; }
 .status.error { color: var(--reference); }
 

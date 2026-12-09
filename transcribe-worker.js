@@ -2,10 +2,12 @@
 // mixer and the page stay responsive. The audio never leaves the device; only the library
 // and the model are downloaded (once; the browser keeps them).
 //
-// in:  { type: 'transcribe', id, audio /* 16 kHz Float32Array */, language /* '' = auto */ }
+// in:  { type: 'transcribe', id, audio /* mono Float32Array */, sr, language /* '' = auto */ }
 // out: { type: 'download', loadedMB, totalMB } | { type: 'working', id }
 //      { type: 'done', id, text } | { type: 'error', id, message }
-import { MODEL, TRANSFORMERS_URL, PIPELINE_OPTIONS, CALL_OPTIONS, tidyText, detectLanguage } from './transcript.js';
+import {
+  MODEL, TRANSFORMERS_URL, PIPELINE_OPTIONS, CALL_OPTIONS, tidyText, detectLanguage, toWhisperInput,
+} from './transcript.js';
 
 let lib = null;
 let asr = null;
@@ -36,8 +38,9 @@ async function load() {
   return asr;
 }
 
-async function transcribe({ id, audio, language }) {
+async function transcribe({ id, audio: original, sr, language }) {
   try {
+    const audio = toWhisperInput(original, sr);
     const model = await load();
     self.postMessage({ type: 'working', id });
     const lang = language || await detectLanguage(model, audio, lib.Tensor);
