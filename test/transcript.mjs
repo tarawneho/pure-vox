@@ -115,7 +115,8 @@ const tests = {
     const caches = { open: async () => cache, keys: async () => [], delete: async () => true,
       match: async (req) => stored.get(req.url ?? req) };
     const offline = async () => { throw new TypeError('Load failed'); };
-    vm.runInNewContext(readFileSync(join(mobile, 'sw.js'), 'utf8'), { self, caches, fetch: offline, URL, Promise });
+    class Request { constructor(url, init = {}) { this.url = url; this.cache = init.cache; } }
+    vm.runInNewContext(readFileSync(join(mobile, 'sw.js'), 'utf8'), { self, caches, fetch: offline, URL, Promise, Request });
     let installed;
     handlers.install({ waitUntil: (p) => { installed = p; } });
     await installed;

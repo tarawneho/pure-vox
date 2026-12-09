@@ -904,7 +904,73 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopPlayback();
 });
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+// ---- updates ----------------------------------------------------------------
+// A Home Screen app usually resumes instead of reloading, so it checks for a new version
+// when it comes back to the screen and offers it (never reloads by itself mid-take);
+// the button checks and reloads now. Takes and the speech model are kept.
+const sw = navigator.serviceWorker;
+const updateBtn = $('update');
+const hadController = !!sw?.controller;
+let updateReady = false;
+
+async function showVersion() {
+  try {
+    const v = (await caches.keys()).filter((k) => k.startsWith('purevox-')).sort().at(-1);
+    $('version').textContent = v ? `Version ${v.replace('purevox-', '')}` : '';
+  } catch { /* no cache storage */ }
+}
+
+function offerUpdate() {
+  updateReady = true;
+  updateBtn.textContent = 'Update ready: tap to reload';
+  updateBtn.classList.add('primary');
+  updateBtn.classList.remove('flat');
+}
+
+async function checkForUpdate() {
+  try {
+    const reg = await sw?.getRegistration();
+    await reg?.update();
+    if (reg?.installing || reg?.waiting) offerUpdate();
+  } catch { /* offline: try again next time */ }
+}
+
+async function updateNow() {
+  if (state.mic) { status('Stop recording before updating.', true); return; }
+  updateBtn.disabled = true;
+  updateBtn.textContent = 'Checking…';
+  try {
+    if (!(await fetch(`version-check?${Date.now()}`, { cache: 'no-store' }).then((r) => r.status < 500))) throw new Error();
+  } catch {
+    updateBtn.disabled = false;
+    updateBtn.textContent = 'Check for updates';
+    status("You're offline: connect to the internet to update.", true);
+    return;
+  }
+  flushTranscript();
+  if (!updateReady) {
+    // wait (briefly) for a new version to take over before reloading
+    const tookOver = new Promise((resolve) => {
+      sw?.addEventListener('controllerchange', resolve, { once: true });
+      setTimeout(resolve, 5000);
+    });
+    try {
+      const reg = await sw?.getRegistration();
+      await reg?.update();
+      if (reg?.installing || reg?.waiting) await tookOver;
+    } catch { /* reload anyway: the page itself is fetched fresh */ }
+  }
+  location.reload();
+}
+
+updateBtn.addEventListener('click', updateNow);
+if (sw) {
+  sw.register('sw.js').catch(() => {});
+  // a new version activated (it takes over at once): offer it; the very first install doesn't count
+  sw.addEventListener('controllerchange', () => { if (hadController) offerUpdate(); showVersion(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+}
+showVersion();
 
 // ---- start ------------------------------------------------------------------
 restoreControls();

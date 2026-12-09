@@ -137,6 +137,7 @@ select {
   -webkit-user-select: text; user-select: text;
 }
 #transcript:focus, select:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.app-update { display: flex; align-items: center; gap: 10px; padding: 4px 6px 0; }
 .status { padding: 0 6px; font-size: 13px; min-height: 2.6em; }
 .status.error { color: var(--reference); }
 

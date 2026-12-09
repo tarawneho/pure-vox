@@ -1,6 +1,6 @@
 // Offline support: the app shell is cached, so Pure Vox opens without a connection.
 // Bump VERSION whenever a file changes so phones pick up the new one.
-const VERSION = 'purevox-2';
+const VERSION = 'purevox-3';
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'dsp.js', 'worker.js', 'recorder-worklet.js',
   'transcript.js', 'transcribe-worker.js',
@@ -14,7 +14,8 @@ const LIBRARY = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/di
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(VERSION)
-      .then((c) => c.addAll(FILES).then(() => c.addAll([LIBRARY]).catch(() => {}))) // the app installs even if the CDN is down
+      // cache: 'reload' so a new version never stores stale copies from the phone's HTTP cache
+      .then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' }))).then(() => c.addAll([LIBRARY]).catch(() => {}))) // the app installs even if the CDN is down
       .then(() => self.skipWaiting()),
   );
 });
@@ -27,7 +28,8 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// network first (so updates arrive), cache when offline
+// network first (so updates arrive), cache when offline; 'no-cache' asks the server every
+// time (GitHub Pages lets phones keep files 10 minutes), which is cheap when nothing changed.
 // Otherwise only the app's own files: the speech model and the WASM runtime are cached by
 // transformers.js itself, so they are not stored twice.
 self.addEventListener('fetch', (event) => {
@@ -41,7 +43,7 @@ self.addEventListener('fetch', (event) => {
   }
   if (new URL(event.request.url).origin !== self.location.origin) return;
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-cache' })
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
