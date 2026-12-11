@@ -227,7 +227,8 @@ for (const layer of LAYERS) {
   const hint = head.querySelector('.layer-hint');
   if (layer.key === 'music') {
     // no Range for a song; instead the vocal can be nudged against the track
-    const nudge = slider({ min: -300, max: 300, value: 0, step: 2, color: COLORS.music, format: signedMs, onInput: nudgeChanged });
+    // wide enough for Bluetooth headphones, which add 150–300 ms that iOS may not report
+    const nudge = slider({ min: -600, max: 600, value: 0, step: 2, color: COLORS.music, format: signedMs, onInput: nudgeChanged });
     box.append(head, ctlRow(layer.caption, amount.input, amount.label), ctlRow('Nudge', nudge.input, nudge.label));
     $('layers').append(box);
     rows.music = { amount, nudge, def: layer.def, hint };
@@ -343,7 +344,7 @@ function showMusic() {
   const hint = rows.music.hint;
   if (state.musicLoading) { hint.textContent = 'Opening the track…'; return; }
   if (!m) { hint.textContent = 'no track chosen: sing over a track, with headphones'; return; }
-  const parts = [m.name, mmss(m.seconds), m.stereo ? 'stereo' : 'mono', 'headphones needed'];
+  const parts = [m.name, mmss(m.seconds), m.stereo ? 'stereo' : 'mono', 'wired headphones work best'];
   const against = state.take?.music?.name;
   if (against && against !== m.name) parts.push(`take recorded against ${against}`);
   hint.textContent = parts.join(' · ');
@@ -974,11 +975,13 @@ async function exportFile(filename, type, action, makeFile, report) {
       await writable.write(file);
       await writable.close();
       report(`Saved ${file.name}`);
-    } else if (action === 'share' && navigator.canShare?.({ files: [file] })) {
+    } else if ((action === 'share' || navigator.standalone) && navigator.canShare?.({ files: [file] })) {
+      // a Home Screen app on iOS cannot download, so Save goes through the sheet, where Save to Files is
       const share = () => navigator.share({ files: [file], title: file.name });
+      if (action === 'save') report(`Choose “Save to Files” in the sheet to keep ${file.name}.`);
       try {
         await share();
-        report(`Shared ${file.name}`);
+        report(`${action === 'save' ? 'Saved' : 'Shared'} ${file.name}`);
       } catch (err) {
         if (err.name !== 'NotAllowedError') throw err;
         // Encoding can outlive the click's permission to open a native sheet.
