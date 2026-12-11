@@ -48,6 +48,7 @@
         <span><i style="background:var(--original)"></i>Original</span>
         <span><i style="background:var(--cleaned)"></i>Original − Room</span>
         <span><i style="background:var(--reference)"></i>Reference</span>
+        <span><i style="background:var(--music)"></i>Music</span>
         <span><i style="background:var(--output)"></i>Result</span>
       </div>
     </section>
@@ -74,6 +75,7 @@
       <div class="row">
         <button id="copy-transcript" class="flat">Copy</button>
         <button id="save-transcript" class="flat">Save</button>
+        <button id="share-transcript" class="flat">Share</button>
         <span class="muted small grow">Runs on this phone; nothing is uploaded.</span>
       </div>
     </section>
@@ -93,7 +95,8 @@
       <input id="gain" type="range" min="-12" max="24" step="1" value="0">
     </div>
     <button id="reset" class="flat">Reset</button>
-    <button id="export" class="primary">Export</button>
+    <button id="share" class="primary-outline" title="Share the result (AirDrop, Messages, other apps)">Share</button>
+    <button id="save" class="primary" title="Save the result as a WAV file">Save</button>
   </footer>
 
   <script type="module" src="app.js"></script>
