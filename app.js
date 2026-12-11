@@ -7,7 +7,9 @@ import { LANGUAGES, QUALITIES, transcriptFilename, friendlyError } from './trans
 const $ = (id) => document.getElementById(id);
 const CALIBRATION_SECONDS = 12;
 const MAX_RECORD_SECONDS = 600;
-const COLORS = { room: '#8e8e99', original: '#64d2ff', cleaned: '#30d158', reference: '#ff9f0a', output: '#ffffff', polish: '#bf5af2' };
+const MAX_MUSIC_SECONDS = 600;
+const MUSIC_TAIL_SECONDS = 3; // recording over a track stops this long after the track ends
+const COLORS = { room: '#8e8e99', original: '#64d2ff', cleaned: '#30d158', reference: '#ff9f0a', music: '#ff7eb6', output: '#ffffff', polish: '#bf5af2' };
 
 // ---------------------------------------------------------------------------
 // storage: takes (untouched originals) and the last room / reference, in IndexedDB
@@ -33,13 +35,27 @@ function idb(store, mode, fn) {
 }
 async function putTake(take) {
   const { audio, room, ...meta } = take;
-  await idb('takes', 'readwrite', (s) => s.put({ ...meta, length: audio.length }));
-  await idb('audio', 'readwrite', (s) => s.put({ audio, room }, take.id));
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['takes', 'audio'], 'readwrite');
+    tx.objectStore('takes').put({ ...meta, length: audio.length });
+    tx.objectStore('audio').put({ audio, room }, take.id);
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
 }
 async function getTake(id) {
   const meta = await idb('takes', 'readonly', (s) => s.get(id));
   const data = meta && await idb('audio', 'readonly', (s) => s.get(id));
   return meta && data ? { ...meta, audio: data.audio, room: data.room } : null;
+}
+/** Change a take's record only (not its audio); keeps the loaded take in step. */
+async function patchTake(id, patch) {
+  if (state.take?.id === id) Object.assign(state.take, patch);
+  await idb('takes', 'readwrite', (store) => {
+    const req = store.get(id);
+    req.onsuccess = () => { if (req.result) store.put({ ...req.result, ...patch }); };
+    return req;
+  });
 }
 async function deleteTake(id) {
   await idb('takes', 'readwrite', (s) => s.delete(id));
@@ -56,10 +72,12 @@ navigator.storage?.persist?.(); // ask Safari not to evict the takes
 const state = {
   take: null,        // {id, name, sr, audio, room}
   reference: null,   // {name, audio, sr}
+  music: null,       // {name, buffer, seconds, stereo} the track to sing over
+  musicLoading: true, micOpening: false,
   result: null,      // last render
   playing: null,     // {key, source}
   busy: false, dirty: false, gen: 0,
-  mic: null,         // {stream, source, node, mode, chunks, started}
+  mic: null,         // {stream, source, node, mode, chunks, started, music: {source, startFrame}, firstFrame}
 };
 
 let ctx = null;
@@ -139,9 +157,9 @@ function rangeSlider(color, onChange) {
   };
 }
 
-function slider({ min, max, value, color, format, onInput }) {
+function slider({ min, max, value, step = 1, color, format, onInput }) {
   const input = document.createElement('input');
-  input.type = 'range'; input.min = min; input.max = max; input.step = 1; input.value = value;
+  input.type = 'range'; input.min = min; input.max = max; input.step = step; input.value = value;
   if (color) input.style.setProperty('--c', color);
   const label = document.createElement('span');
   label.className = 'value';
@@ -167,7 +185,9 @@ const LAYERS = [
   { key: 'original', name: 'Original', hint: 'your take, untouched', caption: 'Level', def: 0 },
   { key: 'cleaned', name: 'Original − Room', hint: 'the take with the room removed', caption: 'Level', def: 100 },
   { key: 'reference', name: 'Reference', hint: 'no file chosen', caption: 'Tone match', def: 0 },
+  { key: 'music', name: 'Music', hint: 'no track chosen: sing over a track, with headphones', caption: 'Level', def: 80 },
 ];
+const signedMs = (v) => (v > 0 ? `+${v} ms` : v < 0 ? `−${-v} ms` : '0 ms');
 const rows = {};
 const playButtons = {};
 for (const layer of LAYERS) {
@@ -183,25 +203,36 @@ for (const layer of LAYERS) {
   listen.setAttribute('aria-label', `Listen to ${layer.name}`);
   listen.addEventListener('click', () => togglePlay(layer.key));
   playButtons[layer.key] = listen;
-  if (layer.key === 'reference') {
+  if (layer.key === 'reference' || layer.key === 'music') {
+    const isMusic = layer.key === 'music';
     const clear = document.createElement('button');
     clear.className = 'flat';
     clear.textContent = '✕';
-    clear.setAttribute('aria-label', 'Remove the reference');
-    clear.addEventListener('click', () => setReference(null));
+    clear.setAttribute('aria-label', isMusic ? 'Remove the music track' : 'Remove the reference');
+    clear.addEventListener('click', () => (isMusic ? setMusic(null) : setReference(null)));
     const choose = document.createElement('label');
     choose.className = 'button flat';
     choose.textContent = 'Choose…';
     const file = document.createElement('input');
-    file.type = 'file'; file.accept = 'audio/*,.wav,.m4a,.mp3,.aac'; file.hidden = true;
-    file.addEventListener('change', () => { if (file.files[0]) chooseReference(file.files[0]); file.value = ''; });
+    file.type = 'file'; file.accept = 'audio/*,.wav,.m4a,.mp3,.aac,.aiff,.caf'; file.hidden = true;
+    file.addEventListener('change', () => { if (file.files[0]) (isMusic ? chooseMusic : chooseReference)(file.files[0]); file.value = ''; });
     choose.append(file);
     head.append(clear, choose);
-    rows.referenceClear = clear;
+    rows[`${layer.key}Clear`] = clear;
+    rows[`${layer.key}File`] = file;
   }
   head.append(listen);
   const amount = slider({ min: 0, max: 100, value: layer.def, color: COLORS[layer.key] === '#ffffff' ? undefined : COLORS[layer.key],
     format: (v) => `${v}%`, onInput: settingsChanged });
+  const hint = head.querySelector('.layer-hint');
+  if (layer.key === 'music') {
+    // no Range for a song; instead the vocal can be nudged against the track
+    const nudge = slider({ min: -300, max: 300, value: 0, step: 2, color: COLORS.music, format: signedMs, onInput: nudgeChanged });
+    box.append(head, ctlRow(layer.caption, amount.input, amount.label), ctlRow('Nudge', nudge.input, nudge.label));
+    $('layers').append(box);
+    rows.music = { amount, nudge, def: layer.def, hint };
+    continue;
+  }
   const rangeLabel = document.createElement('span');
   rangeLabel.className = 'value';
   const range = rangeSlider(COLORS[layer.key], (b) => { rangeLabel.textContent = bandText(b); settingsChanged(); });
@@ -209,7 +240,7 @@ for (const layer of LAYERS) {
   box.append(head, ctlRow(layer.caption, amount.input, amount.label), ctlRow('Range', range.el, rangeLabel));
   $('layers').append(box);
   rows[layer.key] = {
-    amount, range, rangeLabel, def: layer.def, hint: head.querySelector('.layer-hint'),
+    amount, range, rangeLabel, def: layer.def, hint,
     setBand(b) { range.set(b); rangeLabel.textContent = bandText(b); },
   };
 }
@@ -252,6 +283,8 @@ function mixSettings() {
     referenceAmount: state.reference ? rows.reference.amount.value / 100 : 0,
     referenceBand: rows.reference.range.band,
     outputGainDb: Number(gain.value),
+    musicLevel: state.music ? rows.music.amount.value / 100 : 0,
+    musicOffset: musicOffset(),
     gateThresholdDb: fx.gateThreshold.value, gateReductionDb: fx.gateReduction.value,
     reverbAmount: fx.reverbAmount.value / 100, reverbSeconds: fx.reverbSize.value / 10,
   };
@@ -259,7 +292,7 @@ function mixSettings() {
 
 function saveControls() {
   const saved = { gain: Number(gain.value), rows: {}, fx: {} };
-  for (const l of LAYERS) saved.rows[l.key] = { amount: rows[l.key].amount.value, band: rows[l.key].range.band };
+  for (const l of LAYERS) saved.rows[l.key] = { amount: rows[l.key].amount.value, band: rows[l.key].range?.band };
   for (const k of Object.keys(fx)) saved.fx[k] = fx[k].value;
   localStorage.setItem('purevox.controls', JSON.stringify(saved));
 }
@@ -270,7 +303,7 @@ function restoreControls() {
     if (!saved) return;
     for (const l of LAYERS) {
       const r = saved.rows?.[l.key];
-      if (r) { rows[l.key].amount.set(r.amount); rows[l.key].setBand(r.band); }
+      if (r) { rows[l.key].amount.set(r.amount); if (r.band && rows[l.key].setBand) rows[l.key].setBand(r.band); }
     }
     for (const k of Object.keys(fx)) if (saved.fx?.[k] != null) fx[k].set(saved.fx[k]);
     gain.value = saved.gain ?? 0;
@@ -279,11 +312,90 @@ function restoreControls() {
 }
 
 $('reset').addEventListener('click', () => {
-  for (const l of LAYERS) { rows[l.key].amount.set(rows[l.key].def); rows[l.key].setBand([MIN_HZ, MAX_HZ]); }
+  for (const l of LAYERS) { rows[l.key].amount.set(rows[l.key].def); rows[l.key].setBand?.([MIN_HZ, MAX_HZ]); }
   for (const k of Object.keys(fx)) fx[k].set(fx[k].def);
+  rows.music.nudge.set(0);
+  nudgeChanged();
   gain.value = 0;
   gain.dispatchEvent(new Event('input'));
 });
+
+// ---- music: the track to sing over ------------------------------------------
+/** Where the take's first sample sits in the music, in seconds: the alignment measured while
+ *  recording plus the user's nudge. The nudge belongs to the take. */
+function musicOffset() {
+  const m = state.take?.music;
+  return (m?.offset || 0) + rows.music.nudge.value / 1000;
+}
+
+function nudgeChanged() {
+  if (state.take && state.music) {
+    const music = { ...(state.take.music || { name: null, offset: 0 }), nudge: rows.music.nudge.value };
+    patchTake(state.take.id, { music }).catch((err) => status(`Could not store the nudge: ${err.message}`, true));
+  }
+  settingsChanged();
+}
+
+const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}`;
+
+function showMusic() {
+  const m = state.music;
+  const hint = rows.music.hint;
+  if (state.musicLoading) { hint.textContent = 'Opening the track…'; return; }
+  if (!m) { hint.textContent = 'no track chosen: sing over a track, with headphones'; return; }
+  const parts = [m.name, mmss(m.seconds), m.stereo ? 'stereo' : 'mono', 'headphones needed'];
+  const against = state.take?.music?.name;
+  if (against && against !== m.name) parts.push(`take recorded against ${against}`);
+  hint.textContent = parts.join(' · ');
+}
+
+/** Decode a track to the context rate (the one every take uses); stereo is kept. */
+async function decodeMusic(blob, name) {
+  const ac = audioContext();
+  const buffer = await ac.decodeAudioData(await blob.arrayBuffer());
+  if (buffer.duration > MAX_MUSIC_SECONDS) throw new Error(`tracks are limited to ${MAX_MUSIC_SECONDS / 60} minutes`);
+  let track = buffer;
+  if (buffer.numberOfChannels > 2) {
+    track = ac.createBuffer(2, buffer.length, buffer.sampleRate);
+    for (let c = 0; c < buffer.numberOfChannels; c++) {
+      const input = buffer.getChannelData(c);
+      const output = track.getChannelData(c % 2);
+      const count = Math.ceil((buffer.numberOfChannels - c % 2) / 2);
+      for (let i = 0; i < input.length; i++) output[i] += input[i] / count;
+    }
+  }
+  return { name, buffer: track, seconds: track.duration, stereo: track.numberOfChannels === 2 };
+}
+
+async function chooseMusic(file) {
+  if (state.musicLoading || state.mic || state.micOpening) return;
+  status(`Opening ${file.name}…`);
+  state.musicLoading = true;
+  showMusic(); syncButtons();
+  try {
+    const music = await decodeMusic(file, file.name);
+    await kvSet('music', { name: file.name, blob: file }); // the compressed file, not 90 MB of samples
+    setMusic(music);
+    status(`${file.name}: ${mmss(music.seconds)}, ${music.stereo ? 'stereo' : 'mono'}. Put headphones on, then Record to sing over it.`);
+  } catch (err) {
+    status(`Could not open ${file.name}: ${err?.message || 'unsupported format'}`, true);
+  } finally {
+    state.musicLoading = false;
+    showMusic(); syncButtons();
+  }
+}
+
+function setMusic(music) {
+  if (state.playing?.key === 'music') stopPlayback();
+  state.music = music;
+  if (!music) kvSet('music', null);
+  showMusic();
+  // the worker gets its own copy (the page keeps one for monitoring and listening)
+  const copies = music ? Array.from({ length: music.buffer.numberOfChannels },
+    (_, index) => music.buffer.getChannelData(index).slice()) : null;
+  worker.postMessage({ type: 'music', music: copies }, copies ? copies.map((c) => c.buffer) : []);
+  settingsChanged();
+}
 
 // ---------------------------------------------------------------------------
 // rendering
@@ -291,6 +403,7 @@ $('reset').addEventListener('click', () => {
 let renderTimer = 0;
 function settingsChanged() {
   saveControls();
+  state.gen++;
   syncButtons();
   if (!state.take) return;
   clearTimeout(renderTimer);
@@ -301,7 +414,7 @@ function startRender() {
   if (!state.take) return;
   if (state.busy) { state.dirty = true; return; }
   state.busy = true;
-  state.gen += 1;
+  state.dirty = false;
   worker.postMessage({ type: 'render', gen: state.gen, settings: mixSettings() });
 }
 
@@ -311,14 +424,18 @@ worker.onmessage = (event) => {
     if (msg.progress < 1) status(`Removing the room… ${Math.round(msg.progress * 100)}%`);
   } else if (msg.type === 'rendered') {
     state.busy = false;
-    if (msg.gen === state.gen) renderDone(msg);
+    if (state.take && msg.gen === state.gen) renderDone(msg);
     if (state.dirty) { state.dirty = false; startRender(); }
+  } else if (msg.type === 'error' && msg.id != null) {
+    pendingEncodes.get(msg.id)?.reject(new Error(msg.message));
+    pendingEncodes.delete(msg.id);
   } else if (msg.type === 'error') {
     state.busy = false;
     status(`Could not render: ${msg.message}`, true);
     if (state.dirty) { state.dirty = false; startRender(); }
   } else if (msg.type === 'encoded') {
-    pendingEncode?.(msg.wav);
+    pendingEncodes.get(msg.id)?.resolve(msg.wav);
+    pendingEncodes.delete(msg.id);
   }
 };
 
@@ -326,11 +443,11 @@ function renderDone(result) {
   state.result = result;
   followNewMix();
   drawGraph();
-  const seconds = result.output.length / result.sr;
+  const seconds = result.channels[0].length / result.sr;
   const parts = [`${state.take.name} · ${seconds.toFixed(1)} s · peak ${result.peak.toFixed(1)} dBFS`];
   if (result.estimatedRoom && rows.room.amount.value > 0) parts.push('room estimated from pauses');
   if (result.limited) parts.push('too loud: peaks are being limited, lower the volume or a level');
-  if (!result.output.some((v) => v !== 0)) parts.push('silent: raise Original or Original − Room');
+  if (result.peak <= -240) parts.push('silent: raise Original or Original − Room');
   status(parts.join(' · '), result.limited);
   syncButtons();
 }
@@ -372,7 +489,7 @@ function drawGraph() {
     g.fillText('Record a take to see its spectrum', (left + right) / 2, (top + bottom) / 2);
     return;
   }
-  const order = ['room', 'reference', 'original', 'cleaned', 'output'];
+  const order = ['room', 'reference', 'music', 'original', 'cleaned', 'output'];
   for (const key of order) {
     const s = spectra[key];
     if (!s) continue;
@@ -406,23 +523,40 @@ function showLevel(block) {
 async function openMic(mode, onBlock) {
   const ac = audioContext();
   setAudioSession('play-and-record');
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-  });
-  if (!openMic.loaded) { await ac.audioWorklet.addModule('recorder-worklet.js'); openMic.loaded = true; }
-  const source = ac.createMediaStreamSource(stream);
-  const node = new AudioWorkletNode(ac, 'purevox-recorder');
-  const mute = ac.createGain();
-  mute.gain.value = 0;
-  node.port.onmessage = (e) => { showLevel(e.data); onBlock(e.data); };
-  source.connect(node).connect(mute).connect(ac.destination); // keeps the worklet running
-  state.mic = { stream, source, node, mute, mode, sr: ac.sampleRate };
-  return state.mic;
+  state.micOpening = true;
+  syncButtons();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+    });
+    if (!openMic.loaded) { await ac.audioWorklet.addModule('recorder-worklet.js'); openMic.loaded = true; }
+    const source = ac.createMediaStreamSource(stream);
+    const node = new AudioWorkletNode(ac, 'purevox-recorder');
+    const mute = ac.createGain();
+    mute.gain.value = 0;
+    node.port.onmessage = (e) => { showLevel(e.data.block); onBlock(e.data.block, e.data.frame); };
+    source.connect(node).connect(mute).connect(ac.destination); // keeps the worklet running
+    state.mic = { stream, source, node, mute, mode, sr: ac.sampleRate };
+    return state.mic;
+  } catch (err) {
+    stream?.getTracks().forEach((track) => track.stop());
+    setAudioSession('playback');
+    throw err;
+  } finally {
+    state.micOpening = false;
+  }
 }
 
 function closeMic() {
   const mic = state.mic;
   if (!mic) return;
+  if (mic.music) {
+    mic.music.source.onended = null;
+    mic.music.source.stop();
+    mic.music.monitor.disconnect();
+    mic.music = null;
+  }
   mic.node.port.onmessage = null;
   mic.source.disconnect(); mic.node.disconnect(); mic.mute.disconnect();
   mic.stream.getTracks().forEach((t) => t.stop());
@@ -448,12 +582,12 @@ const concat = (chunks) => {
 };
 
 $('measure').addEventListener('click', async () => {
-  if (state.mic) return;
+  if (state.mic || state.micOpening || state.musicLoading) return;
   stopPlayback();
   const chunks = [];
   let mic;
   try {
-    mic = await openMic('measure', (b) => chunks.push(b.slice()));
+    mic = await openMic('measure', (b) => chunks.push(b));
   } catch (err) { micError(err); return; }
   syncButtons();
   const started = Date.now();
@@ -487,37 +621,80 @@ const recordBtn = $('record');
 let timerId = 0;
 recordBtn.addEventListener('click', async () => {
   if (state.mic?.mode === 'record') { finishRecording(); return; }
-  if (state.mic) return;
+  if (state.mic || state.micOpening || state.musicLoading) return;
   stopPlayback();
   const chunks = [];
   try {
-    await openMic('record', (b) => {
-      chunks.push(b.slice());
+    await openMic('record', (b, frame) => {
+      if (!chunks.length) state.mic.firstFrame = frame;
+      chunks.push(b);
       if (chunks.length * 2048 >= MAX_RECORD_SECONDS * state.mic.sr) finishRecording();
     });
   } catch (err) { micError(err); return; }
-  state.mic.chunks = chunks;
-  state.mic.started = Date.now();
+  const mic = state.mic;
+  mic.chunks = chunks;
+  mic.started = Date.now();
+  if (state.music) {
+    try { startMusicForRecording(mic); } catch (err) { micError(err); return; }
+  }
   recordBtn.textContent = '■ Stop';
   recordBtn.classList.add('on');
   timerId = setInterval(() => {
-    const s = (Date.now() - state.mic.started) / 1000;
+    if (mic.music) { // position in the track
+      const pos = Math.max(0, audioContext().currentTime - mic.music.startTime);
+      const progress = `${mmss(Math.min(pos, state.music.seconds))} / ${mmss(state.music.seconds)}`;
+      $('timer').textContent = progress;
+      rows.music.hint.textContent = `Playing… ${progress}`;
+      return;
+    }
+    const s = (Date.now() - mic.started) / 1000;
     $('timer').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${(s % 60).toFixed(1).padStart(4, '0')}`;
   }, 100);
-  status('Recording… tap Stop when you are done.');
+  status(state.music ? `Recording over ${state.music.name}… tap Stop when you are done.` : 'Recording… tap Stop when you are done.');
   syncButtons();
 });
+
+/** Play the track into the headphones from a scheduled graph time, so the take can be
+ *  lined up with it afterwards (see finishRecording). */
+function startMusicForRecording(mic) {
+  const ac = audioContext();
+  const m = state.music;
+  const source = ac.createBufferSource();
+  source.buffer = m.buffer;
+  const monitor = ac.createGain();
+  monitor.gain.value = rows.music.amount.value / 100;
+  source.connect(monitor).connect(ac.destination);
+  const startTime = ac.currentTime + 0.15;
+  source.start(startTime);
+  source.onended = () => { // the track is over: give the singer a moment, then stop
+    if (state.mic === mic && mic.mode === 'record') setTimeout(() => { if (state.mic === mic) finishRecording(); }, MUSIC_TAIL_SECONDS * 1000);
+  };
+  mic.music = { source, monitor, startTime, startFrame: Math.round(startTime * ac.sampleRate), name: m.name };
+}
+
+/** Seconds from the start of the music to the first sample of the take: both are known to the
+ *  graph frame; the hardware latency (mic in, headphones out) is subtracted to compensate for delayed capture.
+ *  What is left is for the Nudge slider. */
+function recordedOffset(mic) {
+  if (!mic.music || mic.firstFrame == null) return null;
+  const ac = audioContext();
+  const latency = (ac.outputLatency || 0) + (ac.baseLatency || 0) + (mic.stream.getAudioTracks()[0]?.getSettings?.().latency || 0);
+  return (mic.firstFrame - mic.music.startFrame) / mic.sr - latency;
+}
 
 async function finishRecording() {
   const mic = state.mic;
   if (!mic || mic.mode !== 'record') return;
   clearInterval(timerId);
+  const offset = recordedOffset(mic);
+  const musicName = mic.music?.name;
   closeMic();
+  showMusic();
   recordBtn.textContent = '● Record';
   recordBtn.classList.remove('on');
   const audio = concat(mic.chunks);
   if (audio.length < mic.sr * 0.5) { status('That take was too short.', true); syncButtons(); return; }
-  const roomEntry = await kvGet('room');
+  const roomEntry = await kvGet('room').catch(() => null);
   const now = new Date();
   const take = {
     id: `${now.getTime()}`,
@@ -525,9 +702,16 @@ async function finishRecording() {
     created: now.getTime(), sr: mic.sr, audio,
     room: roomEntry && roomEntry.sr === mic.sr ? roomEntry.audio : null,
   };
-  await putTake(take);
+  if (offset != null) take.music = { name: musicName, offset, nudge: 0 };
+  try {
+    await putTake(take);
+  } catch (err) {
+    loadTake(take);
+    status(`This take is only in memory. Use Save before leaving. ${err.message}`, true);
+    return;
+  }
   loadTake(take);
-  refreshTakes();
+  await refreshTakes();
 }
 
 // ---------------------------------------------------------------------------
@@ -597,6 +781,8 @@ function loadTake(take) {
   worker.postMessage({ type: 'load', original: take.audio, sr: take.sr });
   worker.postMessage({ type: 'room', room: take.room });
   sendReference();
+  rows.music.nudge.set(take.music?.nudge || 0);
+  showMusic();
   showRoomStatus(take.room ? { audio: take.room } : null);
   showTranscript(take);
   localStorage.setItem('purevox.current', take.id);
@@ -617,14 +803,17 @@ async function refreshTakes() {
     name.className = 'take-name';
     name.textContent = `${t.name} · ${(t.length / t.sr).toFixed(1)} s`;
     name.addEventListener('click', async () => loadTake(await getTake(t.id)));
+    const save = document.createElement('button');
+    save.className = 'flat';
+    save.textContent = 'Save';
+    save.title = 'Save the untouched original as a WAV file';
+    const original = async () => (await getTake(t.id)).audio;
+    save.addEventListener('click', () => exportWav(original, t.sr, `${t.name} original.wav`, 'save'));
     const share = document.createElement('button');
     share.className = 'flat';
-    share.textContent = 'Save';
-    share.title = 'Save the untouched original';
-    share.addEventListener('click', async () => {
-      const full = await getTake(t.id);
-      shareWav(full.audio, full.sr, `${full.name} original.wav`);
-    });
+    share.textContent = 'Share';
+    share.title = 'Share the untouched original';
+    share.addEventListener('click', () => exportWav(original, t.sr, `${t.name} original.wav`, 'share'));
     const del = document.createElement('button');
     del.className = 'flat';
     del.textContent = '✕';
@@ -633,13 +822,16 @@ async function refreshTakes() {
       if (!confirm(`Delete “${t.name}”? The original recording will be gone.`)) return;
       await deleteTake(t.id);
       if (state.take?.id === t.id) {
-        state.take = null; state.result = null; drawGraph(); status('Record a take or open a file to start.');
+        stopPlayback();
+        state.gen++;
+        rows.music.nudge.set(0);
+        state.take = null; showMusic(); state.result = null; drawGraph(); status('Record a take or open a file to start.');
         transcriptBox.dataset.dirty = ''; showTranscript(null);
       }
       refreshTakes();
       syncButtons();
     });
-    li.append(name, share, del);
+    li.append(name, save, share, del);
     list.append(li);
   }
   highlightCurrent();
@@ -654,6 +846,7 @@ function highlightCurrent() {
 // ---------------------------------------------------------------------------
 function layerAudio(key) {
   if (key === 'reference') return state.reference ? [state.reference.audio, state.reference.sr] : null;
+  if (key === 'output') return state.result ? [state.result.channels, state.result.sr] : null;
   if (key === 'room') {
     if (state.result?.room?.length) return [state.result.room, state.result.sr];
     return null;
@@ -662,16 +855,28 @@ function layerAudio(key) {
   return [state.result[key], state.result.sr];
 }
 
+function playbackBuffer(channels, sr) {
+  const buffer = audioContext().createBuffer(channels.length, channels[0].length, sr);
+  channels.forEach((c, i) => buffer.copyToChannel(c, i));
+  return buffer;
+}
+
 /** Start `key` playing from `offset` seconds; false if there is nothing (left) to play. */
 function startSource(key, offset = 0) {
-  const layer = layerAudio(key);
-  if (!layer || !layer[0].length) return false;
-  const [audio, sr] = layer;
-  if (offset >= audio.length / sr) return false;
+  let buffer;
+  if (key === 'music') {
+    buffer = state.music?.buffer;
+  } else {
+    const layer = layerAudio(key);
+    if (!layer?.[0]?.length) return false;
+    const [audio, sr] = layer;
+    const channels = Array.isArray(audio) ? audio : [audio];
+    if (offset >= channels[0].length / sr) return false;
+    buffer = playbackBuffer(channels, sr);
+  }
+  if (!buffer || offset >= buffer.duration) return false;
   const ac = audioContext();
   setAudioSession('playback');
-  const buffer = ac.createBuffer(1, audio.length, sr);
-  buffer.copyToChannel(audio, 0);
   const source = ac.createBufferSource();
   source.buffer = buffer;
   source.connect(ac.destination);
@@ -696,7 +901,7 @@ function togglePlay(key) {
  *  slider (gate and reverb too) is heard as it moves, not only after Stop and Play. */
 function followNewMix() {
   const p = state.playing;
-  if (!p || p.key === 'reference') return; // the reference doesn't change with the mix
+  if (!p || p.key === 'reference' || p.key === 'music') return; // these don't change with the mix
   const offset = audioContext().currentTime - p.startedAt;
   p.source.onended = null;
   try { p.source.stop(); } catch { /* already ended */ }
@@ -716,46 +921,93 @@ function stopPlayback() {
 $('play').addEventListener('click', () => togglePlay('output'));
 
 // ---------------------------------------------------------------------------
-// export: 24-bit WAV through the share sheet (Save to Files, AirDrop, ...)
+// export: 24-bit WAV, saved as a file or sent through the share sheet (AirDrop, ...)
 // ---------------------------------------------------------------------------
-let pendingEncode = null;
+let encodeId = 0;
+const pendingEncodes = new Map();
 function encode(audio, sr) {
-  return new Promise((resolve) => {
-    pendingEncode = (wav) => { pendingEncode = null; resolve(wav); };
-    worker.postMessage({ type: 'encode', id: Date.now(), audio, sr });
+  const id = ++encodeId;
+  return new Promise((resolve, reject) => {
+    pendingEncodes.set(id, { resolve, reject });
+    try {
+      worker.postMessage({ type: 'encode', id, audio, sr });
+    } catch (err) {
+      pendingEncodes.delete(id);
+      reject(err);
+    }
   });
 }
 
-async function shareWav(audio, sr, filename) {
-  status('Preparing the WAV…');
-  const wav = await encode(audio, sr);
-  const file = new File([wav], filename.replace(/[\\/:*?"<>|]/g, '-'), { type: 'audio/wav' });
-  const how = await shareFile(file);
-  status(how ? `${how} ${file.name} · 24-bit ${sr} Hz` : 'Export cancelled.');
+function exportWav(getAudio, sr, filename, action) {
+  filename = filename.replace(/[\\/:*?"<>|]/g, '-');
+  return exportFile(filename, 'audio/wav', action, async () => {
+    status('Preparing the WAV…');
+    const audio = await getAudio();
+    return new File([await encode(audio, sr)], filename, { type: 'audio/wav' });
+  }, status);
 }
 
-/** Share sheet when the phone offers it, else a download. Returns 'Shared', 'Saved' or null (cancelled). */
-async function shareFile(file) {
-  try {
-    if (navigator.canShare?.({ files: [file] })) {
-      await navigator.share({ files: [file], title: file.name });
-      return 'Shared';
-    }
-  } catch (err) {
-    if (err?.name === 'AbortError') return null;
-  }
+function downloadFile(file) {
   const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url; a.download = file.name;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
-  return 'Saved';
+  return 'Download requested for';
 }
 
-$('export').addEventListener('click', () => {
-  if (!state.result || state.busy) return;
-  shareWav(state.result.output.slice(), state.result.sr, `${state.take.name} clean.wav`);
-});
+// Open the picker inside the click, before reading IndexedDB or encoding a long take.
+async function exportFile(filename, type, action, makeFile, report) {
+  try {
+    let handle;
+    if (action === 'save' && window.showSaveFilePicker) {
+      try {
+        const ext = `.${filename.split('.').pop()}`;
+        handle = await window.showSaveFilePicker({ suggestedName: filename, types: [{ accept: { [type]: [ext] } }] });
+      } catch (err) {
+        if (err.name !== 'SecurityError' && err.name !== 'NotAllowedError') throw err;
+      }
+    }
+    const file = await makeFile();
+    if (handle) {
+      const writable = await handle.createWritable();
+      await writable.write(file);
+      await writable.close();
+      report(`Saved ${file.name}`);
+    } else if (action === 'share' && navigator.canShare?.({ files: [file] })) {
+      const share = () => navigator.share({ files: [file], title: file.name });
+      try {
+        await share();
+        report(`Shared ${file.name}`);
+      } catch (err) {
+        if (err.name !== 'NotAllowedError') throw err;
+        // Encoding can outlive the click's permission to open a native sheet.
+        const button = document.createElement('button');
+        button.textContent = `Share ${file.name}`;
+        button.onclick = async () => {
+          try { await share(); report(`Shared ${file.name}`); }
+          catch (error) { report(error.name === 'AbortError' ? 'Share cancelled.' : error.message); }
+          button.remove();
+        };
+        report('Your file is ready.');
+        $(report === status ? 'status' : 'transcript-status').after(button);
+      }
+    } else {
+      report(`${downloadFile(file)} ${file.name}`);
+    }
+  } catch (err) {
+    report(err.name === 'AbortError' ? 'Export cancelled.' : `Could not export ${filename}: ${err.message}`, true);
+  }
+}
+
+for (const action of ['save', 'share']) {
+  $(action).addEventListener('click', () => {
+    const result = state.result;
+    if (!result || result.gen !== state.gen) return;
+    const filename = `${state.take.name} ${result.channels.length > 1 ? 'mix' : 'clean'}.wav`;
+    exportWav(() => result.channels, result.sr, filename, action);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // transcript: Whisper on the phone (transcribe-worker.js); kept on the take's record
@@ -767,14 +1019,7 @@ function transcriptStatus(text, error = false) {
 }
 
 async function saveTranscript(id, text) {
-  const meta = await idb('takes', 'readonly', (s) => s.get(id));
-  if (!meta) return; // deleted meanwhile
-  if (text) meta.transcript = text; else delete meta.transcript;
-  await idb('takes', 'readwrite', (s) => s.put(meta));
-  // the loaded take is written back whole by other code (room measurement), so keep it in step
-  if (state.take?.id === id) {
-    if (text) state.take.transcript = text; else delete state.take.transcript;
-  }
+  await patchTake(id, { transcript: text });
 }
 
 // edits are saved shortly after typing stops, and before the take changes or the app hides
@@ -888,12 +1133,13 @@ $('copy-transcript').addEventListener('click', async () => {
   }
 });
 
-$('save-transcript').addEventListener('click', async () => {
-  const name = state.take?.name ?? 'Pure Vox';
-  const file = new File([transcriptBox.value], transcriptFilename(name), { type: 'text/plain' });
-  const how = await shareFile(file);
-  transcriptStatus(how ? `${how} ${file.name}` : 'Save cancelled.');
-});
+for (const action of ['save', 'share']) {
+  $(`${action}-transcript`).addEventListener('click', () => {
+    const name = transcriptFilename(state.take?.name ?? 'Pure Vox');
+    const file = new File([transcriptBox.value], name, { type: 'text/plain' });
+    exportFile(name, file.type, action, () => file, transcriptStatus);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // misc
@@ -905,15 +1151,21 @@ function status(text, error = false) {
 }
 
 function syncButtons() {
-  const micBusy = !!state.mic;
+  const micBusy = state.micOpening || !!state.mic;
   $('measure').disabled = micBusy;
-  recordBtn.disabled = micBusy && state.mic.mode !== 'record';
-  $('export').disabled = !state.result || micBusy;
+  recordBtn.disabled = state.musicLoading || state.micOpening || (micBusy && state.mic?.mode !== 'record');
+  $('save').disabled = $('share').disabled = !state.result || state.result.gen !== state.gen || micBusy;
+  const musicLocked = micBusy || state.musicLoading;
+  rows.musicFile.disabled = musicLocked;
+  rows.musicClear.disabled = !state.music || musicLocked;
+  rows.music.amount.input.disabled = !state.music || musicLocked;
+  rows.music.nudge.input.disabled = !state.take || !state.music || musicLocked;
+  playButtons.music.disabled = !state.music || musicLocked;
   $('play').disabled = !state.result || micBusy;
   $('transcribe').disabled = !state.take || !!transcriber.job;
   const noText = !transcriptBox.value.trim();
   $('copy-transcript').disabled = noText;
-  $('save-transcript').disabled = noText;
+  $('share-transcript').disabled = $('save-transcript').disabled = noText;
   const hasRef = !!state.reference;
   rows.reference.amount.input.disabled = !hasRef;
   rows.reference.range.setEnabled(hasRef);
@@ -1001,6 +1253,15 @@ const savedRoom = await kvGet('room');
 if (savedRoom) { showRoomStatus(savedRoom); $('measure').textContent = 'Measure again'; }
 const savedRef = await kvGet('reference');
 if (savedRef) { state.reference = savedRef; rows.reference.hint.textContent = savedRef.name; }
+try {
+  const stored = await kvGet('music');
+  if (stored?.blob) setMusic(await decodeMusic(stored.blob, stored.name));
+} catch (err) {
+  status(`Could not reopen the backing track: ${err.message}`, true);
+} finally {
+  state.musicLoading = false;
+  showMusic();
+}
 await refreshTakes();
 const currentId = localStorage.getItem('purevox.current');
 const current = currentId && await getTake(currentId);
