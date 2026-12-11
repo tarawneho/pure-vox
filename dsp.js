@@ -39,6 +39,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   gateReductionDb: 0,
   reverbAmount: 0,
   reverbSeconds: 1.2,
+  musicLevel: 0.8,   // the Music layer, when a track is loaded
+  musicOffset: 0,    // seconds from the start of the music to the first sample of the take
 });
 
 const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -406,6 +408,44 @@ export function softLimit(audio) {
   return { audio: out, limited: true };
 }
 
+/** softLimit for several channels with one shared gain per sample, so a stereo image
+ *  does not wander when only one side is loud. */
+export function softLimitChannels(channels) {
+  const knee = 0.8 * CEILING;
+  const n = channels[0].length;
+  const over = channels.some((channel) => channel.some((sample) => Math.abs(sample) > CEILING));
+  if (!over) return { channels, limited: false };
+  // placeSong allocated these output buffers. Limit them in place on long recordings.
+  for (let i = 0; i < n; i++) {
+    let peak = 0;
+    for (const channel of channels) peak = Math.max(peak, Math.abs(channel[i]));
+    if (peak <= knee) continue;
+    const gain = (knee + (CEILING - knee) * Math.tanh((peak - knee) / (CEILING - knee))) / peak;
+    for (const channel of channels) channel[i] *= gain;
+  }
+  return { channels, limited: true };
+}
+
+// ---------------------------------------------------------------------------
+// The Music layer: a (stereo) track the take was sung over
+// ---------------------------------------------------------------------------
+/** The song: `level` x the music on each channel, plus the mono vocal starting at
+ *  `offsetSamples` (negative: the take began before the music, its first samples are
+ *  dropped). `music` is [left, right|null]; the song is as long as the longer of the two. */
+export function placeSong(vocal, music, level, offsetSamples) {
+  const [left, right] = music;
+  const start = Math.round(offsetSamples);
+  const n = Math.max(left.length, start + vocal.length);
+  const out = [left, right || left].map((ch) => {
+    const o = new Float32Array(n);
+    for (let i = 0; i < ch.length; i++) o[i] = level * ch[i];
+    const from = Math.max(0, -start);
+    for (let i = from; i < vocal.length; i++) o[start + i] += vocal[i];
+    return o;
+  });
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Room removal: stationary spectral gating, as noisereduce.reduce_noise(stationary=True)
 // ---------------------------------------------------------------------------
@@ -710,8 +750,14 @@ export class Mixer {
     this.sr = sr;
     this.room = null;
     this.reference = null;
+    this.music = null; // [left, right|null] at this.sr
     this.cache = null; // {key, audio}: one entry, takes can be minutes long
     this.profile = null;
+  }
+
+  setMusic(music) {
+    this.music = music && music[0]?.length ? [music[0], music[1] || null] : null;
+    this.musicSpectrum = null;
   }
 
   setRoom(room) {
@@ -759,35 +805,64 @@ export class Mixer {
     const g = 10 ** (s.outputGainDb / 20);
     if (g !== 1) { mix = Float32Array.from(mix); for (let i = 0; i < mix.length; i++) mix[i] *= g; }
     mix = reverb(mix, sr, s.reverbAmount, s.reverbSeconds);
-    const { audio: output, limited } = softLimit(mix);
-    const result = { original: originalPart, cleaned: cleanedPart, output, sr, limited, spectra: {} };
+    const level = clip(s.musicLevel ?? 0, 0, 1);
+    let output, channels, limited;
+    if (this.music && level > 0) {
+      // the song: stereo, the vocal placed where it was sung
+      const song = placeSong(mix, this.music, level, (s.musicOffset || 0) * sr);
+      ({ channels, limited } = softLimitChannels(song));
+      output = new Float32Array(channels[0].length);
+      for (let i = 0; i < output.length; i++) output[i] = 0.5 * (channels[0][i] + channels[1][i]);
+    } else {
+      ({ audio: output, limited } = softLimit(mix));
+      channels = [output];
+    }
+    const result = { original: originalPart, cleaned: cleanedPart, output, channels, sr, limited, spectra: {} };
     if (withSpectra) {
       result.spectra.room = smoothSpectrum(this.roomProfile, sr);
       result.spectra.original = smoothSpectrum(originalPart, sr);
       result.spectra.cleaned = smoothSpectrum(cleanedPart, sr);
       result.spectra.output = smoothSpectrum(output, sr);
       if (this.reference) result.spectra.reference = smoothSpectrum(this.reference, sr);
+      if (this.music && level > 0) {
+        if (!this.musicSpectrum) this.musicSpectrum = smoothSpectrum(this.monoMusic(), sr);
+        // the track's own level moves the curve up and down; the shape is cached
+        result.spectra.music = { grid: this.musicSpectrum.grid, level: this.musicSpectrum.level.map((v) => v + 20 * Math.log10(level)) };
+      }
     }
     return result;
+  }
+
+  monoMusic() {
+    const [l, r] = this.music;
+    if (!r) return l;
+    const m = new Float32Array(l.length);
+    for (let i = 0; i < m.length; i++) m[i] = 0.5 * (l[i] + r[i]);
+    return m;
   }
 }
 
 // ---------------------------------------------------------------------------
-// WAV encoding (24-bit PCM, mono)
+// WAV encoding (24-bit PCM): one Float32Array for mono, or an array of channels
 // ---------------------------------------------------------------------------
 export function encodeWav24(audio, sr) {
-  const n = audio.length;
-  const buf = new ArrayBuffer(44 + n * 3);
+  const channels = Array.isArray(audio) ? audio : [audio];
+  const nch = channels.length;
+  const n = channels[0].length;
+  const bytes = n * nch * 3;
+  const buf = new ArrayBuffer(44 + bytes);
   const v = new DataView(buf);
   const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-  str(0, 'RIFF'); v.setUint32(4, 36 + n * 3, true); str(8, 'WAVE');
-  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, sr, true); v.setUint32(28, sr * 3, true); v.setUint16(32, 3, true); v.setUint16(34, 24, true);
-  str(36, 'data'); v.setUint32(40, n * 3, true);
+  str(0, 'RIFF'); v.setUint32(4, 36 + bytes, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nch, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 3 * nch, true); v.setUint16(32, 3 * nch, true); v.setUint16(34, 24, true);
+  str(36, 'data'); v.setUint32(40, bytes, true);
   let o = 44;
-  for (let i = 0; i < n; i++, o += 3) {
-    const s = Math.round(clip(audio[i], -1, 1) * 8388607);
-    v.setUint8(o, s & 0xff); v.setUint8(o + 1, (s >> 8) & 0xff); v.setUint8(o + 2, (s >> 16) & 0xff);
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < nch; c++, o += 3) {
+      const s = Math.round(clip(channels[c][i], -1, 1) * 8388607);
+      v.setUint8(o, s & 0xff); v.setUint8(o + 1, (s >> 8) & 0xff); v.setUint8(o + 2, (s >> 16) & 0xff);
+    }
   }
   return buf;
 }
