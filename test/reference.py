@@ -11,7 +11,7 @@ import numpy as np
 from scipy import ndimage  # noqa: F401  (imported by effects)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from voice_comp import compensate, effects, mixer, noise  # noqa: E402
+from voice_comp import analysis, compensate, config, effects, mixer, noise  # noqa: E402
 
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
@@ -59,5 +59,40 @@ result = m.render(settings)
 save("render_output", result.output)
 f, lvl = mixer.smooth_spectrum(take, sr)
 save("spectrum_take", lvl)
-(out / "manifest.json").write_text(json.dumps({"sr": sr, "cases": cases}))
+# ---- the voice portrait: what analysis.py measures, for analysis.js to agree with -------------
+def sung(rate_hz, seconds, notes, vibrato_hz, depth_cents, tilt):
+    """Notes of 1.5 s with half a second between them, vibrato growing in over each."""
+    t = np.arange(int(rate_hz * seconds)) / rate_hz
+    u = t % 2.0
+    f0 = np.asarray(notes, dtype=float)[np.minimum((t // 2.0).astype(int), len(notes) - 1)]
+    f = f0 * 2.0 ** (depth_cents * np.sin(2 * np.pi * vibrato_hz * t) * np.minimum(1.0, u / 0.4) / 1200.0)
+    phase = 2 * np.pi * np.cumsum(f) / rate_hz
+    env = np.where(u < 1.5, np.minimum(1.0, np.minimum(u / 0.03, (1.5 - u) / 0.03)), 0.0)
+    level = 10.0 ** (-6.0 * ((t // 2.0) % 2) / 20.0)  # every second note 6 dB down
+    voice = sum(0.15 / h**tilt * np.sin(h * phase + 2.1 * h * h) for h in range(1, 40))
+    return (voice * env * level + 0.002 * rng.standard_normal(t.size)).astype(np.float32)
+
+
+portraits = []
+for name, rate_hz, audio in (
+    ("portrait_sung", sr, sung(sr, 8.0, (220.0, 261.63, 329.63, 293.66), 5.6, 45.0, 1.3)),
+    ("portrait_straight", sr, sung(sr, 6.0, (146.83, 164.81, 196.0), 0.0, 0.0, 0.8)),
+    ("portrait_44k", 44_100, sung(44_100, 6.0, (392.0, 440.0, 523.25), 6.4, 70.0, 1.8)),
+    ("portrait_take", sr, take),  # the bursts of the take above, in its room noise
+):
+    save(name, audio)
+    found = analysis.portrait(audio, rate_hz)
+    portraits.append({
+        "name": name, "sr": rate_hz,
+        "median_hz": found["pitch"]["median_hz"], "low_hz": found["pitch"]["low_hz"],
+        "high_hz": found["pitch"]["high_hz"], "voiced_share": found["pitch"]["voiced_share"],
+        "note": found["pitch"]["note"]["name"] if found["pitch"]["note"] else None,
+        "vibrato": found["vibrato"], "bands": found["tone"]["bands"], "dynamics": found["dynamics"],
+        "verdicts": [v["key"] for v in found["verdicts"]],
+    })
+
+(out / "manifest.json").write_text(json.dumps({
+    "sr": sr, "cases": cases,
+    "portrait": {"constants": config.portrait_constants(), "cases": portraits},
+}))
 print("ok", out)

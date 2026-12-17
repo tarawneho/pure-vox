@@ -2,12 +2,12 @@
 // Nothing is processed automatically and nothing is added to the voice; with the
 // defaults the result is the original minus the room noise at the original level.
 import { DEFAULT_SETTINGS, MIN_HZ, MAX_HZ, dbfs } from './dsp.js';
-import { LANGUAGES, QUALITIES, transcriptFilename, friendlyError } from './transcript.js';
+import { facts } from './analysis.js';
+import { fxSettings, HUM_LABELS, LOW_CUT_OFF, LOUDNESS_OFF, TUNE_KEYS } from './settings.js';
+import { MAX_RECORD_SECONDS, MAX_MUSIC_SECONDS, recordingProgress, limitMessage, clock, Spool, assembleSpool, joinBlocks } from './recording.js';
 
 const $ = (id) => document.getElementById(id);
 const CALIBRATION_SECONDS = 12;
-const MAX_RECORD_SECONDS = 600;
-const MAX_MUSIC_SECONDS = 600;
 const MUSIC_TAIL_SECONDS = 3; // recording over a track stops this long after the track ends
 const COLORS = { room: '#8e8e99', original: '#64d2ff', cleaned: '#30d158', reference: '#ff9f0a', music: '#ff7eb6', output: '#ffffff', polish: '#bf5af2' };
 
@@ -15,15 +15,20 @@ const COLORS = { room: '#8e8e99', original: '#64d2ff', cleaned: '#30d158', refer
 // storage: takes (untouched originals) and the last room / reference, in IndexedDB
 // ---------------------------------------------------------------------------
 const db = await new Promise((resolve, reject) => {
-  const req = indexedDB.open('purevox', 1);
-  req.onupgradeneeded = () => {
-    req.result.createObjectStore('takes', { keyPath: 'id' }); // list: name, date, length
-    req.result.createObjectStore('audio');                    // id -> {audio, room}
-    req.result.createObjectStore('kv');
+  const req = indexedDB.open('purevox', 2);
+  req.onupgradeneeded = () => { // also runs on phones that already have version 1: add what is missing
+    const have = req.result.objectStoreNames;
+    if (!have.contains('takes')) req.result.createObjectStore('takes', { keyPath: 'id' }); // list: name, date, length
+    if (!have.contains('audio')) req.result.createObjectStore('audio');                    // id -> {audio, room}
+    if (!have.contains('kv')) req.result.createObjectStore('kv');
+    // version 2: the take being recorded, a second at a time (see recording.js)
+    if (!have.contains('spool')) req.result.createObjectStore('spool', { keyPath: 'seq' });
   };
   req.onsuccess = () => resolve(req.result);
   req.onerror = () => reject(req.error);
+  req.onblocked = () => reject(new Error('Pure Vox is open in another tab: close it and reload'));
 });
+db.onversionchange = () => db.close(); // a newer version of the app is opening the database
 
 function idb(store, mode, fn) {
   return new Promise((resolve, reject) => {
@@ -31,6 +36,7 @@ function idb(store, mode, fn) {
     const req = fn(tx.objectStore(store));
     tx.oncomplete = () => resolve(req && req.result);
     tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error('storage transaction aborted')); // a full disk can abort at commit, with no error event
   });
 }
 async function putTake(take) {
@@ -66,6 +72,13 @@ const kvGet = (key) => idb('kv', 'readonly', (s) => s.get(key));
 const kvSet = (key, value) => idb('kv', 'readwrite', (s) => (value == null ? s.delete(key) : s.put(value, key)));
 navigator.storage?.persist?.(); // ask Safari not to evict the takes
 
+// the spool: the recording in progress, on disk. 'spool' in kv says what it is ({sr, started, music}).
+const spoolWrite = (seq, data) => idb('spool', 'readwrite', (s) => s.put({ seq, data }));
+async function clearSpool() {
+  await idb('spool', 'readwrite', (s) => s.clear());
+  await kvSet('spool', null);
+}
+
 // ---------------------------------------------------------------------------
 // state
 // ---------------------------------------------------------------------------
@@ -74,9 +87,13 @@ const state = {
   reference: null,   // {name, audio, sr}
   music: null,       // {name, buffer, seconds, stereo} the track to sing over
   musicLoading: true, micOpening: false,
+  spoolBusy: true,   // the spool is being read (start-up recovery) or stored (Stop): Record would erase it
+  spoolKept: '',     // why a recording that could not be opened is still in the spool; Record leaves it alone
   result: null,      // last render
+  portrait: null,    // {takeId, key, portrait, hum, speechDb}: the voice portrait last made (see "voice portrait")
   playing: null,     // {key, source}
   busy: false, dirty: false, gen: 0,
+  notice: '',        // why the last recording ended by itself; shown until another take is opened
   mic: null,         // {stream, source, node, mode, chunks, started, music: {source, startFrame}, firstFrame}
 };
 
@@ -93,10 +110,6 @@ function setAudioSession(type) {
 }
 
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-// speech to text runs in its own worker, started on first use (see "transcript" below)
-const transcriber = { worker: null, job: null }; // job: {id, takeId, takeName}
-const transcriptBox = $('transcript');
-let transcriptTimer = null;
 
 // ---------------------------------------------------------------------------
 // controls
@@ -246,7 +259,7 @@ for (const layer of LAYERS) {
   };
 }
 
-// ---- polish: gate and reverb (Clarity Vx needs the Mac) ---------------------
+// ---- polish: clean, tune, gate, level and reverb (Clarity Vx needs the Mac) -
 const fx = {};
 function effect(name, hint, sliders) {
   const box = document.createElement('div');
@@ -260,9 +273,24 @@ function effect(name, hint, sliders) {
   }
   $('polish').append(box);
 }
+effect('Clean', 'takes out what the microphone added: rumble, mains hum and harsh esses', [
+  { key: 'lowCut', caption: 'Low cut', min: LOW_CUT_OFF, max: 200, step: 10, value: LOW_CUT_OFF, format: (v) => (v === LOW_CUT_OFF ? 'off' : `${v} Hz`) },
+  { key: 'hum', caption: 'Hum', min: 0, max: 3, value: 0, format: (v) => HUM_LABELS[v] },
+  { key: 'deEss', caption: 'De-ess', min: 0, max: 100, value: 0, format: (v) => (v === 0 ? 'off' : `${v}%`) },
+]);
+effect('Tune', 'pulls each sung note toward the nearest note of the key', [
+  { key: 'tuneAmount', caption: 'Amount', min: 0, max: 100, value: 0, format: (v) => (v === 0 ? 'off' : `${v}%`) },
+  { key: 'tuneSpeed', caption: 'Speed', min: 0, max: 100, value: 50, format: (v) => `${v}%` },
+  { key: 'tuneKey', caption: 'Key', min: 0, max: TUNE_KEYS.length - 1, step: 1, value: 0, format: (v) => TUNE_KEYS[v] },
+]);
 effect('Gate', 'turns down everything quieter than the threshold: the gaps between words', [
   { key: 'gateThreshold', caption: 'Threshold', min: -80, max: -20, value: -50, format: (v) => `${v} dB` },
   { key: 'gateReduction', caption: 'Reduce by', min: 0, max: 60, value: 0, format: (v) => (v === 0 ? 'off' : `−${v} dB`) },
+]);
+effect('Level', 'evens out loud and quiet parts and sets how loud the take is', [
+  { key: 'leveller', caption: 'Leveller', min: 0, max: 100, value: 0, format: (v) => (v === 0 ? 'off' : `${v}%`) },
+  { key: 'loudness', caption: 'Loudness', min: LOUDNESS_OFF, max: -12, value: LOUDNESS_OFF, format: (v) => (v === LOUDNESS_OFF ? 'off' : `${v} dB`) },
+  { key: 'roomFollow', caption: 'Room follow', min: 0, max: 1, value: 0, format: (v) => (v ? 'on' : 'off') },
 ]);
 effect('Reverb', 'adds room reverb after everything else', [
   { key: 'reverbAmount', caption: 'Amount', min: 0, max: 100, value: 0, format: (v) => `${v}%` },
@@ -286,8 +314,7 @@ function mixSettings() {
     outputGainDb: Number(gain.value),
     musicLevel: state.music ? rows.music.amount.value / 100 : 0,
     musicOffset: musicOffset(),
-    gateThresholdDb: fx.gateThreshold.value, gateReductionDb: fx.gateReduction.value,
-    reverbAmount: fx.reverbAmount.value / 100, reverbSeconds: fx.reverbSize.value / 10,
+    ...fxSettings(Object.fromEntries(Object.keys(fx).map((k) => [k, fx[k].value]))),
   };
 }
 
@@ -416,23 +443,37 @@ function startRender() {
   if (state.busy) { state.dirty = true; return; }
   state.busy = true;
   state.dirty = false;
-  worker.postMessage({ type: 'render', gen: state.gen, settings: mixSettings() });
+  state.rendering = mixSettings(); // one render at a time, so this is what the next result was made with
+  worker.postMessage({ type: 'render', gen: state.gen, settings: state.rendering });
 }
 
 worker.onmessage = (event) => {
   const msg = event.data;
   if (msg.type === 'progress') {
-    if (msg.progress < 1) status(`Removing the room… ${Math.round(msg.progress * 100)}%`);
+    if (msg.progress < 1) status(withNotice(`Removing the room… ${Math.round(msg.progress * 100)}%`), !!state.notice);
+  } else if (msg.type === 'layer') {
+    pendingLayers.get(msg.id)?.resolve(msg); // fetchLayer checks its gen
+    pendingLayers.delete(msg.id);
+  } else if (msg.type === 'analyzed') {
+    pendingPortraits.get(msg.id)?.resolve(msg);
+    pendingPortraits.delete(msg.id);
   } else if (msg.type === 'rendered') {
     state.busy = false;
+    msg.settings = state.rendering;
+    msg.layers = {}; // 'original' / 'cleaned', fetched when listened to (fetchLayer)
     if (state.take && msg.gen === state.gen) renderDone(msg);
     if (state.dirty) { state.dirty = false; startRender(); }
   } else if (msg.type === 'error' && msg.id != null) {
-    pendingEncodes.get(msg.id)?.reject(new Error(msg.message));
-    pendingEncodes.delete(msg.id);
+    for (const pending of [pendingEncodes, pendingLayers, pendingPortraits]) {
+      pending.get(msg.id)?.reject(new Error(msg.message));
+      pending.delete(msg.id);
+    }
   } else if (msg.type === 'error') {
     state.busy = false;
     status(`Could not render: ${msg.message}`, true);
+    state.failedGen = msg.gen; // fetchLayer: no mix is coming for these settings
+    noRender(msg.message);
+    showPortrait();
     if (state.dirty) { state.dirty = false; startRender(); }
   } else if (msg.type === 'encoded') {
     pendingEncodes.get(msg.id)?.resolve(msg.wav);
@@ -441,15 +482,18 @@ worker.onmessage = (event) => {
 };
 
 function renderDone(result) {
+  dropLayers(); // they belong to the mix this one replaces
   state.result = result;
+  for (const waiter of renderWaiters.splice(0)) waiter.resolve();
   followNewMix();
   drawGraph();
+  refreshPortrait();
   const seconds = result.channels[0].length / result.sr;
   const parts = [`${state.take.name} · ${seconds.toFixed(1)} s · peak ${result.peak.toFixed(1)} dBFS`];
   if (result.estimatedRoom && rows.room.amount.value > 0) parts.push('room estimated from pauses');
   if (result.limited) parts.push('too loud: peaks are being limited, lower the volume or a level');
   if (result.peak <= -240) parts.push('silent: raise Original or Original − Room');
-  status(parts.join(' · '), result.limited);
+  status(withNotice(parts.join(' · ')), result.limited || !!state.notice);
   syncButtons();
 }
 
@@ -511,6 +555,150 @@ function drawGraph() {
 window.addEventListener('resize', drawGraph);
 
 // ---------------------------------------------------------------------------
+// voice portrait: pitch, vibrato, tone and dynamics of the take (analysis.js, in the worker)
+// ---------------------------------------------------------------------------
+// Made only while the card is open, from the Original − Room layer the worker holds for the
+// current mix: nothing is rendered for it. It is kept until that layer changes (the room
+// sliders, the Original − Room band, another take), so moving any other slider costs nothing.
+const portraitBox = $('portrait-box');
+const portraitCanvas = $('portrait');
+const pendingPortraits = new Map(); // ids shared with the encodes and the layers
+let portraitAsked = null;           // the key of the request the worker is working on
+
+/** What the portrait of this mix depends on: the take and what shapes its Original − Room layer. */
+function portraitKey(result = state.result) {
+  if (!state.take || !result) return null;
+  const s = result.settings;
+  return `${state.take.id}:${JSON.stringify([s.roomAmount, s.roomBand, s.cleanedBand, !!s.roomFollow])}`;
+}
+
+function portraitStatus(text, error = false) {
+  const el = $('portrait-status');
+  el.textContent = text;
+  el.classList.toggle('error', error);
+}
+
+async function refreshPortrait() {
+  showPortrait();
+  const result = state.result;
+  if (!portraitBox.open || !result || result.gen !== state.gen) return; // a mix is on its way: renderDone calls again
+  const key = portraitKey(result);
+  if (state.portrait?.key === key || portraitAsked === key) return;
+  portraitAsked = key;
+  portraitStatus('Listening to the take…');
+  const id = ++encodeId;
+  let failure = null;
+  try {
+    const reply = await new Promise((resolve, reject) => {
+      pendingPortraits.set(id, { resolve, reject });
+      worker.postMessage({ type: 'analyze', id, gen: result.gen });
+    });
+    // still the same take and the same layer (other sliders may have moved meanwhile)
+    if (portraitKey() === key) state.portrait = { takeId: state.take.id, key, portrait: reply.portrait, hum: reply.hum, speechDb: reply.speechDb };
+  } catch (err) {
+    failure = err;
+  }
+  if (portraitAsked === key) portraitAsked = null;
+  if (failure && state.result === result && state.result.gen === state.gen) portraitStatus(`Could not analyse the take: ${failure.message}`, true);
+  else refreshPortrait(); // shows it; asks again if the mix was replaced while this one was made
+}
+
+function showPortrait() {
+  const made = state.portrait && state.take && state.portrait.takeId === state.take.id ? state.portrait : null;
+  if (!made) state.portrait = null;
+  const p = made?.portrait;
+  const stale = !!made && made.key !== portraitKey();
+  portraitBox.classList.toggle('stale', stale);
+  $('portrait-note').textContent = p?.pitch.note
+    ? `· ${p.pitch.note.name}${p.vibrato.present ? ` · vibrato ${p.vibrato.rateHz.toFixed(1)} Hz` : ''}` : '';
+  const rows = p ? facts(p, { hum: made.hum, humHz: state.result?.settings.humHz, speechDb: made.speechDb }) : [];
+  $('portrait-facts').replaceChildren(...rows.flatMap(({ label, text }) => {
+    const dt = document.createElement('dt'), dd = document.createElement('dd');
+    dt.textContent = label; dd.textContent = text;
+    return [dt, dd];
+  }));
+  $('portrait-verdicts').replaceChildren(...(p ? p.verdicts : []).map(({ text }) => {
+    const li = document.createElement('li');
+    li.textContent = text;
+    return li;
+  }));
+  if (!state.take) portraitStatus('Record a take or open a file to see its portrait.');
+  else if (!p) portraitStatus(state.failedGen === state.gen ? 'No mix to analyse.' : 'Listening to the take…');
+  else portraitStatus(stale ? 'The room settings changed: listening again…' : 'Measured on Original − Room, as the room sliders leave it. Hum is looked for in the take as recorded.');
+  drawPortrait(p);
+}
+
+const PORTRAIT_RAMP = [[28, 28, 34], [48, 209, 88], [255, 255, 255]]; // the card, Original − Room green, white
+function drawPortrait(p) {
+  if (!portraitBox.open) return; // a closed card has no size
+  const dpr = window.devicePixelRatio || 1;
+  const w = portraitCanvas.clientWidth, h = portraitCanvas.clientHeight;
+  portraitCanvas.width = w * dpr; portraitCanvas.height = h * dpr;
+  const g = portraitCanvas.getContext('2d');
+  g.scale(dpr, dpr);
+  g.clearRect(0, 0, w, h);
+  const left = 30, right = w - 8, top = 6, bottom = h - 18;
+  g.font = '10px -apple-system, system-ui, sans-serif';
+  g.fillStyle = '#6a6a74';
+  if (!p) {
+    g.textAlign = 'center';
+    g.fillText(state.take ? 'Listening…' : 'Record a take to see its portrait', (left + right) / 2, (top + bottom) / 2);
+    return;
+  }
+  const grid = p.spectrogram;
+  // the picture: one pixel per cell, stretched over the plot
+  const cells = document.createElement('canvas');
+  cells.width = grid.cols; cells.height = grid.rows;
+  const image = new ImageData(grid.cols, grid.rows);
+  for (let c = 0; c < grid.cols; c++) {
+    for (let r = 0; r < grid.rows; r++) {
+      const t = grid.data[c * grid.rows + r] / 255;
+      const [from, to, f] = t < 0.6 ? [PORTRAIT_RAMP[0], PORTRAIT_RAMP[1], t / 0.6] : [PORTRAIT_RAMP[1], PORTRAIT_RAMP[2], (t - 0.6) / 0.4];
+      const at = 4 * ((grid.rows - 1 - r) * grid.cols + c); // row 0 is the lowest pitch: the bottom line
+      for (let k = 0; k < 3; k++) image.data[at + k] = from[k] + (to[k] - from[k]) * f;
+      image.data[at + 3] = 255;
+    }
+  }
+  cells.getContext('2d').putImageData(image, 0, 0);
+  g.imageSmoothingEnabled = true;
+  g.drawImage(cells, left, top, right - left, bottom - top);
+  const x = (seconds) => left + (seconds / Math.max(grid.duration, 1e-9)) * (right - left);
+  const y = (hz) => bottom - (Math.log(hz / grid.minHz) / Math.log(grid.maxHz / grid.minHz)) * (bottom - top);
+  // the note grid: every C
+  g.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+  g.lineWidth = 1;
+  g.textAlign = 'right';
+  for (let octave = 2; octave <= 8; octave++) {
+    const hz = 440 * 2 ** ((12 * (octave + 1) - 69) / 12);
+    if (hz < grid.minHz || hz > grid.maxHz) continue;
+    g.beginPath(); g.moveTo(left, y(hz)); g.lineTo(right, y(hz)); g.stroke();
+    g.fillText(`C${octave}`, left - 4, y(hz) + 3);
+  }
+  g.textAlign = 'left'; g.fillText('0 s', left, h - 5);
+  g.textAlign = 'right'; g.fillText(`${grid.duration.toFixed(1)} s`, right, h - 5);
+  // the sung pitch, broken where nothing is sung
+  const { f0, hopS, t0 } = p.pitch;
+  g.strokeStyle = COLORS.reference;
+  g.lineWidth = 2;
+  g.lineJoin = 'round';
+  g.beginPath();
+  let pen = false;
+  for (let i = 0; i < f0.length; i++) {
+    if (!(f0[i] > 0)) { pen = false; continue; }
+    const px = x(t0 + i * hopS), py = Math.min(bottom, Math.max(top, y(f0[i])));
+    if (pen) g.lineTo(px, py); else g.moveTo(px, py);
+    pen = true;
+  }
+  g.stroke();
+}
+portraitBox.open = localStorage.getItem('purevox.portrait') === '1';
+portraitBox.addEventListener('toggle', () => {
+  localStorage.setItem('purevox.portrait', portraitBox.open ? '1' : '0');
+  refreshPortrait();
+});
+window.addEventListener('resize', () => drawPortrait(state.portrait?.portrait));
+
+// ---------------------------------------------------------------------------
 // microphone: measure the room, record a take
 // ---------------------------------------------------------------------------
 const meterFill = $('meter-fill');
@@ -538,7 +726,7 @@ async function openMic(mode, onBlock) {
     mute.gain.value = 0;
     node.port.onmessage = (e) => { showLevel(e.data.block); onBlock(e.data.block, e.data.frame); };
     source.connect(node).connect(mute).connect(ac.destination); // keeps the worklet running
-    state.mic = { stream, source, node, mute, mode, sr: ac.sampleRate };
+    state.mic = { stream, source, node, mute, mode, sr: ac.sampleRate, samples: 0 };
     return state.mic;
   } catch (err) {
     stream?.getTracks().forEach((track) => track.stop());
@@ -558,6 +746,7 @@ function closeMic() {
     mic.music.monitor.disconnect();
     mic.music = null;
   }
+  mic.unwatch?.();
   mic.node.port.onmessage = null;
   mic.source.disconnect(); mic.node.disconnect(); mic.mute.disconnect();
   mic.stream.getTracks().forEach((t) => t.stop());
@@ -622,25 +811,55 @@ const recordBtn = $('record');
 let timerId = 0;
 recordBtn.addEventListener('click', async () => {
   if (state.mic?.mode === 'record') { finishRecording(); return; }
-  if (state.mic || state.micOpening || state.musicLoading) return;
+  if (state.mic || state.micOpening || state.musicLoading || state.spoolBusy) return;
   stopPlayback();
   const chunks = [];
+  // every second of the take goes to disk as it is recorded; a full disk does not stop the recording
+  // A recording that could not be opened is still in the spool (state.spoolKept): it is not
+  // erased for this one, which then has no copy on disk.
+  const kept = !!state.spoolKept;
+  let unspooled = kept ? ' An earlier recording is still kept on the phone, so this take is only in memory until you stop.' : '';
+  // (not awaited: the microphone must be opened inside the tap, before anything else is waited for)
+  const cleared = kept ? null : clearSpool().catch(() => {});
+  const spool = kept ? null : new Spool((seq, data) => cleared.then(() => spoolWrite(seq, data)), undefined,
+    () => { unspooled = ' Storage is full: this take is only in memory until you stop.'; });
   try {
     await openMic('record', (b, frame) => {
-      if (!chunks.length) state.mic.firstFrame = frame;
+      const mic = state.mic;
+      if (!chunks.length) {
+        mic.firstFrame = frame;
+        const offset = recordedOffset(mic);
+        const meta = { sr: mic.sr, started: Date.now(), music: offset != null ? { name: mic.music.name, offset, nudge: 0 } : null };
+        cleared?.then(() => kvSet('spool', meta)).catch(() => {});
+      }
       chunks.push(b);
-      if (chunks.length * 2048 >= MAX_RECORD_SECONDS * state.mic.sr) finishRecording();
+      spool?.push(b);
+      mic.samples += b.length; // counted, not assumed: blocks need not all be the same length
+      if (recordingProgress(mic.samples, mic.sr).full) finishRecording(limitMessage());
     });
   } catch (err) { micError(err); return; }
   const mic = state.mic;
   mic.chunks = chunks;
+  mic.spool = spool;
+  watchInterruptions(mic);
+  holdScreen();
   mic.started = Date.now();
   if (state.music) {
     try { startMusicForRecording(mic); } catch (err) { micError(err); return; }
   }
   recordBtn.textContent = '■ Stop';
   recordBtn.classList.add('on');
+  const recording = state.music ? `Recording over ${state.music.name}… tap Stop when you are done.` : 'Recording… tap Stop when you are done.';
+  let warned = false, shown = '';
   timerId = setInterval(() => {
+    // the time left, from the samples actually recorded, once the limit is near
+    const { warning, remaining } = recordingProgress(mic.samples, mic.sr);
+    if (warning !== warned) {
+      warned = warning;
+      $('timer').classList.toggle('ending', warning);
+    }
+    const text = recording + unspooled + (warning ? ` ${clock(Math.ceil(remaining))} left before the ${MAX_RECORD_SECONDS / 60} minute limit.` : '');
+    if (text !== shown) { shown = text; status(text, warning || !!unspooled); }
     if (mic.music) { // position in the track
       const pos = Math.max(0, audioContext().currentTime - mic.music.startTime);
       const progress = `${mmss(Math.min(pos, state.music.seconds))} / ${mmss(state.music.seconds)}`;
@@ -651,7 +870,8 @@ recordBtn.addEventListener('click', async () => {
     const s = (Date.now() - mic.started) / 1000;
     $('timer').textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${(s % 60).toFixed(1).padStart(4, '0')}`;
   }, 100);
-  status(state.music ? `Recording over ${state.music.name}… tap Stop when you are done.` : 'Recording… tap Stop when you are done.');
+  state.notice = '';
+  status(recording);
   syncButtons();
 });
 
@@ -683,36 +903,159 @@ function recordedOffset(mic) {
   return (mic.firstFrame - mic.music.startFrame) / mic.sr - latency;
 }
 
-async function finishRecording() {
+/** `notice` says why the recording ended when it was not the Stop button. */
+async function finishRecording(notice = '') {
   const mic = state.mic;
   if (!mic || mic.mode !== 'record') return;
   clearInterval(timerId);
+  $('timer').classList.remove('ending');
   const offset = recordedOffset(mic);
   const musicName = mic.music?.name;
   closeMic();
+  releaseScreen();
   showMusic();
   recordBtn.textContent = '● Record';
   recordBtn.classList.remove('on');
-  const audio = concat(mic.chunks);
-  if (audio.length < mic.sr * 0.5) { status('That take was too short.', true); syncButtons(); return; }
+  // Record stays off until the take is stored: a new recording starts by erasing the spool,
+  // and this one's spool is cleared at the end, which must not hit the next take's.
+  state.spoolBusy = true;
+  syncButtons();
+  let stored = false;
+  try {
+    // the last unfinished batch too, so the copy on disk is the whole take if storing it fails
+    await mic.spool?.flush();
+    // an hour is about 700 MB: this is where a phone can run out of memory. The blocks are let go
+    // of as they are copied, so the take is not held twice.
+    const audio = joinBlocks(mic.chunks);
+    if (audio.length < mic.sr * 0.5) {
+      status(notice ? `${notice.replace(' The take is saved.', '')} That take was too short to keep.` : 'That take was too short.', true);
+      if (mic.spool) await clearSpool().catch(() => {});
+      return;
+    }
+    const take = await newTake(audio, mic.sr, new Date(), offset != null ? { name: musicName, offset, nudge: 0 } : null);
+    try {
+      await putTake(take);
+      stored = true;
+    } catch (err) {
+      // the spooled copy (if it got to disk) is left alone: it is offered again when the app next opens
+      if (mic.spool && !mic.spool.failed) state.spoolKept = SPOOL_KEPT; // so the next Record does not erase it
+      loadTake(take, `${notice.replace('The take is saved.', '')}This take is only in memory. Use Save before leaving. ${err.message}`);
+      return;
+    }
+    if (mic.spool) await clearSpool().catch(() => {}); // the take is stored: the spool has done its job
+    loadTake(take, notice);
+    await refreshTakes().catch(() => {});
+  } catch (err) {
+    // not enough memory to put the take together or to open it: say where it is, erase nothing
+    mic.chunks = null;
+    if (stored) {
+      status(`The take is saved, but it could not be opened: ${err.message}`, true);
+      refreshTakes().catch(() => {});
+    } else if (mic.spool && !mic.spool.failed) {
+      state.spoolKept = SPOOL_KEPT;
+      status(SPOOL_KEPT, true);
+    } else {
+      status(`This recording was too long to open on this phone, and there was no copy of it on disk: it is lost. ${err.message}`, true);
+    }
+  } finally {
+    state.spoolBusy = false;
+    syncButtons();
+  }
+}
+
+/** A take from freshly recorded (or recovered) audio, with the last measured room. */
+async function newTake(audio, sr, when, music) {
   const roomEntry = await kvGet('room').catch(() => null);
-  const now = new Date();
   const take = {
-    id: `${now.getTime()}`,
-    name: `Take ${now.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`,
-    created: now.getTime(), sr: mic.sr, audio,
-    room: roomEntry && roomEntry.sr === mic.sr ? roomEntry.audio : null,
+    id: `${when.getTime()}`,
+    name: `Take ${when.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${when.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}`,
+    created: when.getTime(), sr, audio,
+    room: roomEntry && roomEntry.sr === sr ? roomEntry.audio : null,
   };
-  if (offset != null) take.music = { name: musicName, offset, nudge: 0 };
+  if (music) take.music = music;
+  return take;
+}
+
+// ---- keeping a long take alive ------------------------------------------------
+// The screen stays on while recording (auto-lock would stop the microphone), and a
+// recording the system interrupts (a call, another app taking the mic) is ended and saved
+// with what it has, instead of running on as silence.
+let screenLock = null;
+async function holdScreen() {
+  if (screenLock || !navigator.wakeLock || document.hidden) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    if (state.mic?.mode !== 'record') { lock.release().catch(() => {}); return; } // stopped meanwhile
+    screenLock = lock;
+    lock.addEventListener('release', () => { if (screenLock === lock) screenLock = null; }); // the system drops it when the app is hidden
+  } catch { /* low power mode, or not supported: the recording goes on */ }
+}
+function releaseScreen() {
+  const lock = screenLock;
+  screenLock = null;
+  lock?.release().catch(() => {});
+}
+
+const INTERRUPTED = 'The recording was interrupted (a call, or another app took the microphone). The take is saved.';
+function watchInterruptions(mic) {
+  const ac = audioContext();
+  const interrupted = () => { if (state.mic === mic) finishRecording(INTERRUPTED); };
+  // a moment's grace: the state can blip while iOS switches the audio route
+  mic.onState = () => { if (ac.state !== 'running') setTimeout(() => { if (ac.state !== 'running') interrupted(); }, 1000); };
+  ac.addEventListener('statechange', mic.onState);
+  mic.track = mic.stream.getAudioTracks()[0];
+  mic.track?.addEventListener('ended', interrupted);
+  mic.unwatch = () => {
+    ac.removeEventListener('statechange', mic.onState);
+    mic.track?.removeEventListener('ended', interrupted);
+  };
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (state.mic?.mode !== 'record') return;
+  if (document.hidden) state.mic.spool?.flush(); // the page may not come back: put the last second on disk
+  else holdScreen();                             // the wake lock was dropped while hidden
+});
+window.addEventListener('pagehide', () => { if (state.mic?.mode === 'record') state.mic.spool?.flush(); });
+
+const SPOOL_KEPT = 'The recording is safe on the phone, but it is too long to open right now. Close other apps and reopen Pure Vox to recover it.';
+
+/** A recording that never reached Stop (reload, crash, the page was suspended): offer it back. */
+async function recoverSpool() {
+  const meta = await kvGet('spool');
+  const batches = await idb('spool', 'readonly', (s) => s.count());
+  if (!meta || !batches) { if (meta || batches) await clearSpool(); return false; }
+  const when = new Date(meta.started || Date.now());
+  let audio;
+  try {
+    audio = assembleSpool(await idb('spool', 'readonly', (s) => s.getAll()), MAX_RECORD_SECONDS * meta.sr);
+  } catch {
+    // not enough memory to read it or put it together: it stays on disk unless the user says otherwise
+    if (confirm(`A recording from ${when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} was interrupted before it was saved. It is safe on the phone, but too long to open right now.\n\nOK: keep it and try again the next time Pure Vox opens.\nCancel: discard it.`)) {
+      state.spoolKept = SPOOL_KEPT;
+      status(SPOOL_KEPT, true);
+    } else {
+      await clearSpool();
+    }
+    return false;
+  }
+  if (audio.length < meta.sr * 0.5
+    || !confirm(`A recording from ${when.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} was interrupted before it was saved (${clock(audio.length / meta.sr)}).\n\nOK: recover it as a take.\nCancel: discard it.`)) {
+    await clearSpool();
+    return false;
+  }
+  const take = await newTake(audio, meta.sr, when, meta.music);
   try {
     await putTake(take);
   } catch (err) {
-    loadTake(take);
-    status(`This take is only in memory. Use Save before leaving. ${err.message}`, true);
-    return;
+    state.spoolKept = SPOOL_KEPT; // still on disk: the next Record does not erase it
+    loadTake(take, `Recovered an interrupted recording, but it could not be stored: it is only in memory. Use Save before leaving. ${err.message}`);
+    return true;
   }
-  loadTake(take);
+  await clearSpool();
+  loadTake(take, 'Recovered an interrupted recording.');
   await refreshTakes();
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -775,19 +1118,22 @@ function sendReference() {
 // ---------------------------------------------------------------------------
 // takes
 // ---------------------------------------------------------------------------
-function loadTake(take) {
+function loadTake(take, notice = '') {
   stopPlayback();
+  state.notice = notice;
   state.take = take;
+  dropLayers();
   state.result = null;
+  state.portrait = null;
+  showPortrait();
   worker.postMessage({ type: 'load', original: take.audio, sr: take.sr });
   worker.postMessage({ type: 'room', room: take.room });
   sendReference();
   rows.music.nudge.set(take.music?.nudge || 0);
   showMusic();
   showRoomStatus(take.room ? { audio: take.room } : null);
-  showTranscript(take);
   localStorage.setItem('purevox.current', take.id);
-  status(`Processing ${take.name}…`);
+  status(withNotice(`Processing ${take.name}…`), !!notice);
   highlightCurrent();
   settingsChanged();
 }
@@ -826,8 +1172,8 @@ async function refreshTakes() {
         stopPlayback();
         state.gen++;
         rows.music.nudge.set(0);
-        state.take = null; showMusic(); state.result = null; drawGraph(); status('Record a take or open a file to start.');
-        transcriptBox.dataset.dirty = ''; showTranscript(null);
+        dropLayers(); noRender('the take was deleted');
+        state.take = null; state.notice = ''; showMusic(); state.result = null; drawGraph(); showPortrait(); status('Record a take or open a file to start.');
       }
       refreshTakes();
       syncButtons();
@@ -852,8 +1198,44 @@ function layerAudio(key) {
     if (state.result?.room?.length) return [state.result.room, state.result.sr];
     return null;
   }
-  if (!state.result) return null;
-  return [state.result[key], state.result.sr];
+  const layer = state.result?.layers[key];
+  return layer ? [layer, state.result.sr] : null;
+}
+
+// The Original and Original − Room layers stay in the worker (a long take is too big to send
+// with every render); the page asks for one when it is listened to and keeps it until the
+// next render, another take or a delete. A layer belongs to one render: it is asked for by
+// that render's gen, the worker answers only while it still holds that render, and a reply
+// for any gen but the current one is ignored. Ids are shared with the encodes: one counter.
+const FETCHED = ['original', 'cleaned'];
+const pendingLayers = new Map();
+const renderWaiters = []; // listen taps waiting for the mix that is being made
+function dropLayers() {
+  if (state.result) state.result.layers = {};
+  for (const pending of pendingLayers.values()) pending.reject(new Error('the mix changed meanwhile'));
+  pendingLayers.clear();
+}
+/** No mix is coming (the render failed, the take is gone): nobody waits for one any longer. */
+function noRender(why) {
+  for (const waiter of renderWaiters.splice(0)) waiter.reject(new Error(why));
+}
+async function fetchLayer(key) {
+  // the sliders have moved since the last mix: wait for the one being made, never fetch the old
+  if (!state.result || state.result.gen !== state.gen) {
+    if (!state.take) throw new Error('nothing to render');
+    if (state.failedGen === state.gen) throw new Error('the mix could not be rendered'); // nothing to wait for
+    await new Promise((resolve, reject) => renderWaiters.push({ resolve, reject }));
+  }
+  const result = state.result;
+  if (!result || result.gen !== state.gen) throw new Error('the mix changed meanwhile');
+  if (result.layers[key]) return;
+  const id = ++encodeId;
+  const reply = await new Promise((resolve, reject) => {
+    pendingLayers.set(id, { resolve, reject });
+    worker.postMessage({ type: 'layer', id, key, gen: result.gen });
+  });
+  if (reply.gen !== state.gen || state.result !== result) throw new Error('the mix changed meanwhile');
+  result.layers[key] = reply.audio;
 }
 
 function playbackBuffer(channels, sr) {
@@ -887,10 +1269,24 @@ function startSource(key, offset = 0) {
   return true;
 }
 
-function togglePlay(key) {
+let playRequest = 0; // a newer tap on Play or Stop cancels a layer that is still on its way
+async function togglePlay(key) {
   const was = state.playing?.key;
+  const waiting = playButtons[key]?.classList.contains('waiting');
   stopPlayback();
-  if (was === key || state.mic) return;
+  if (was === key || waiting || state.mic) return;
+  if (FETCHED.includes(key) && state.result && !state.result.layers[key]) {
+    audioContext(); // woken inside the tap; the sound starts when the layer arrives
+    const request = playRequest;
+    playButtons[key].classList.add('waiting');
+    try {
+      // a slider moved while it was on its way: ask again for the new mix (a few times at most)
+      for (let tries = 0; ; tries++) {
+        try { await fetchLayer(key); break; } catch (err) { if (tries >= 3 || request !== playRequest || !state.result) throw err; }
+      }
+    } catch { return; } finally { playButtons[key].classList.remove('waiting'); }
+    if (request !== playRequest || state.playing || state.mic) return;
+  }
   if (!startSource(key)) return;
   const btn = key === 'output' ? $('play') : playButtons[key];
   btn.textContent = '■';
@@ -903,6 +1299,15 @@ function togglePlay(key) {
 function followNewMix() {
   const p = state.playing;
   if (!p || p.key === 'reference' || p.key === 'music') return; // these don't change with the mix
+  if (FETCHED.includes(p.key)) {
+    // the old layer keeps playing until the new one has come from the worker
+    fetchLayer(p.key).then(() => { if (state.playing === p) carryOn(p); }, () => {});
+    return;
+  }
+  carryOn(p);
+}
+
+function carryOn(p) {
   const offset = audioContext().currentTime - p.startedAt;
   p.source.onended = null;
   try { p.source.stop(); } catch { /* already ended */ }
@@ -910,6 +1315,7 @@ function followNewMix() {
 }
 
 function stopPlayback() {
+  playRequest++;
   const p = state.playing;
   if (!p) return;
   state.playing = null;
@@ -993,7 +1399,7 @@ async function exportFile(filename, type, action, makeFile, report) {
           button.remove();
         };
         report('Your file is ready.');
-        $(report === status ? 'status' : 'transcript-status').after(button);
+        $('status').after(button);
       }
     } else {
       report(`${downloadFile(file)} ${file.name}`);
@@ -1013,140 +1419,10 @@ for (const action of ['save', 'share']) {
 }
 
 // ---------------------------------------------------------------------------
-// transcript: Whisper on the phone (transcribe-worker.js); kept on the take's record
-// ---------------------------------------------------------------------------
-function transcriptStatus(text, error = false) {
-  const el = $('transcript-status');
-  el.textContent = text;
-  el.classList.toggle('error', error);
-}
-
-async function saveTranscript(id, text) {
-  await patchTake(id, { transcript: text });
-}
-
-// edits are saved shortly after typing stops, and before the take changes or the app hides
-function flushTranscript() {
-  clearTimeout(transcriptTimer);
-  transcriptTimer = null;
-  const id = transcriptBox.dataset.takeId;
-  if (!id || transcriptBox.dataset.dirty !== '1') return;
-  transcriptBox.dataset.dirty = '';
-  saveTranscript(id, transcriptBox.value.trim() ? transcriptBox.value : '');
-}
-
-function showTranscript(take) {
-  // reopening the same take: keep what was just typed (it is being saved)
-  const keep = take && take.id === transcriptBox.dataset.takeId && transcriptBox.dataset.dirty === '1';
-  flushTranscript();
-  if (!keep) transcriptBox.value = take?.transcript ?? '';
-  transcriptBox.dataset.takeId = take?.id ?? '';
-  if (!transcriber.job) transcriptStatus('');
-  syncButtons();
-}
-
-transcriptBox.addEventListener('input', () => {
-  transcriptBox.dataset.dirty = '1';
-  clearTimeout(transcriptTimer);
-  transcriptTimer = setTimeout(flushTranscript, 500);
-  syncButtons();
-});
-transcriptBox.addEventListener('change', flushTranscript);
-document.addEventListener('visibilitychange', () => { if (document.hidden) flushTranscript(); });
-
-// a picker filled from [value, label] pairs, remembered on this device
-function rememberedSelect(id, options, key) {
-  const select = $(id);
-  select.innerHTML = options.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
-  try { select.value = localStorage.getItem(key) ?? options[0][0]; } catch { /* private mode */ }
-  if (select.selectedIndex < 0) select.value = options[0][0];
-  select.addEventListener('change', () => {
-    try { localStorage.setItem(key, select.value); } catch { /* private mode */ }
-  });
-}
-rememberedSelect('language', LANGUAGES, 'purevox.language');
-rememberedSelect('quality', QUALITIES, 'purevox.quality');
-
-function onTranscriber(event) {
-  const msg = event.data;
-  const job = transcriber.job;
-  if (msg.type === 'download') {
-    transcriptStatus(`Downloading the speech model… ${msg.loadedMB} / ${msg.totalMB} MB (once only)`);
-    return;
-  }
-  if (!job || msg.id !== job.id) return;
-  if (msg.type === 'working') {
-    transcriptStatus(`Transcribing ${job.takeName}… this can take a minute.`);
-    return;
-  }
-  if (msg.type === 'progress') {
-    if (msg.done < msg.total) transcriptStatus(`Transcribing ${job.takeName}… ${Math.round((100 * msg.done) / msg.total)}%`);
-    return;
-  }
-  transcriber.job = null;
-  if (msg.type === 'error') {
-    stopTranscriber(); // a fresh worker next time: never reuse a failed download or model
-    transcriptStatus(friendlyError(msg.message), true);
-  } else {
-    saveTranscript(job.takeId, msg.text);
-    const here = transcriptBox.dataset.takeId === job.takeId;
-    if (here) { transcriptBox.value = msg.text; transcriptBox.dataset.dirty = ''; clearTimeout(transcriptTimer); }
-    if (!msg.text) transcriptStatus('No speech found.');
-    else transcriptStatus(here ? '' : `Transcribed ${job.takeName}.`);
-  }
-  syncButtons();
-}
-
-function stopTranscriber() {
-  transcriber.worker?.terminate(); // frees its memory (the model) at once
-  transcriber.worker = null;
-}
-
-$('transcribe').addEventListener('click', () => {
-  const take = state.take;
-  if (!take || transcriber.job) return;
-  if (!transcriber.worker) {
-    transcriber.worker = new Worker(new URL('./transcribe-worker.js', import.meta.url), { type: 'module' });
-    transcriber.worker.onmessage = onTranscriber;
-    transcriber.worker.onerror = (e) => {
-      e.preventDefault?.();
-      stopTranscriber();
-      if (transcriber.job) onTranscriber({ data: { type: 'error', id: transcriber.job.id, message: e.message || 'the speech engine stopped' } });
-    };
-  }
-  transcriber.job = { id: `${Date.now()}`, takeId: take.id, takeName: take.name };
-  const audio = take.audio.slice(); // the worker resamples it to 16 kHz
-  transcriber.worker.postMessage(
-    { type: 'transcribe', id: transcriber.job.id, audio, sr: take.sr, language: $('language').value, quality: $('quality').value },
-    [audio.buffer],
-  );
-  transcriptStatus('Getting ready…');
-  syncButtons();
-});
-
-$('copy-transcript').addEventListener('click', async () => {
-  const text = transcriptBox.value;
-  try {
-    await navigator.clipboard.writeText(text);
-    transcriptStatus('Copied.');
-  } catch {
-    transcriptBox.focus();
-    transcriptBox.select();
-    transcriptStatus(document.execCommand?.('copy') ? 'Copied.' : 'Select the text and copy it.');
-  }
-});
-
-for (const action of ['save', 'share']) {
-  $(`${action}-transcript`).addEventListener('click', () => {
-    const name = transcriptFilename(state.take?.name ?? 'Pure Vox');
-    const file = new File([transcriptBox.value], name, { type: 'text/plain' });
-    exportFile(name, file.type, action, () => file, transcriptStatus);
-  });
-}
-
-// ---------------------------------------------------------------------------
 // misc
 // ---------------------------------------------------------------------------
+const withNotice = (text) => (state.notice ? `${state.notice} ${text}` : text);
+
 function status(text, error = false) {
   const el = $('status');
   el.textContent = text;
@@ -1156,7 +1432,7 @@ function status(text, error = false) {
 function syncButtons() {
   const micBusy = state.micOpening || !!state.mic;
   $('measure').disabled = micBusy;
-  recordBtn.disabled = state.musicLoading || state.micOpening || (micBusy && state.mic?.mode !== 'record');
+  recordBtn.disabled = state.musicLoading || state.micOpening || state.spoolBusy || (micBusy && state.mic?.mode !== 'record');
   $('save').disabled = $('share').disabled = !state.result || state.result.gen !== state.gen || micBusy;
   const musicLocked = micBusy || state.musicLoading;
   rows.musicFile.disabled = musicLocked;
@@ -1165,10 +1441,6 @@ function syncButtons() {
   rows.music.nudge.input.disabled = !state.take || !state.music || musicLocked;
   playButtons.music.disabled = !state.music || musicLocked;
   $('play').disabled = !state.result || micBusy;
-  $('transcribe').disabled = !state.take || !!transcriber.job;
-  const noText = !transcriptBox.value.trim();
-  $('copy-transcript').disabled = noText;
-  $('share-transcript').disabled = $('save-transcript').disabled = noText;
   const hasRef = !!state.reference;
   rows.reference.amount.input.disabled = !hasRef;
   rows.reference.range.setEnabled(hasRef);
@@ -1225,7 +1497,6 @@ async function updateNow() {
     status("You're offline: connect to the internet to update.", true);
     return;
   }
-  flushTranscript();
   if (!updateReady) {
     // wait (briefly) for a new version to take over before reloading
     const tookOver = new Promise((resolve) => {
@@ -1265,9 +1536,17 @@ try {
   state.musicLoading = false;
   showMusic();
 }
-await refreshTakes();
+await refreshTakes().catch((err) => status(`Could not list the takes: ${err.message}`, true));
+const recovered = await recoverSpool().catch((err) => {
+  // whatever is in the spool was not looked at: keep it, so the next Record does not erase it
+  state.spoolKept = `Could not check for an interrupted recording, so anything there is kept for next time: ${err.message}`;
+  status(state.spoolKept, true);
+  return false;
+});
+state.spoolBusy = false; // Record was off until here: it starts by erasing the spool
 const currentId = localStorage.getItem('purevox.current');
-const current = currentId && await getTake(currentId);
-if (current) loadTake(current);
+const current = !recovered && currentId && await getTake(currentId);
+if (current) loadTake(current, state.spoolKept);
 syncButtons();
 drawGraph();
+showPortrait();

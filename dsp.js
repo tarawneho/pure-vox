@@ -1,10 +1,14 @@
 // Pure Vox audio engine for the browser: a port of voice_comp/mixer.py, noise.py,
-// effects.py and the reference EQ from compensate.py. No dependencies; runs in a
+// effects.py and the reference EQ from compensate.py. No outside dependencies; runs in a
 // Web Worker on the phone and under Node for the tests.
 //
 // output = original * level (in its band) + cleaned * level (in its band), then the
 // gate, the reference tone, the output gain and reverb, then a soft limiter. Every
 // filter is linear-phase and delay compensated, so the layers stay sample-aligned.
+
+// tune.js -> analysis.js -> dsp.js is a cycle; it is safe because nothing is called from
+// another module while the modules load, only later from Mixer.render.
+import { tune } from './tune.js';
 
 export const MIN_HZ = 20;
 export const MAX_HZ = 20000;
@@ -24,6 +28,7 @@ const EQ_MAX_GAIN_DB = 12;
 const EQ_NUM_TAPS = 4097;
 const EQ_SMOOTHING_OCTAVES = 1 / 3;
 const DOMINANT_MIN_HZ = 40;
+export const ROOM_SECTION_SECONDS = 30; // roomFollow: how often the noise profile is taken afresh
 
 export const DEFAULT_SETTINGS = Object.freeze({
   roomAmount: DENOISE_STRENGTH,
@@ -41,6 +46,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reverbSeconds: 1.2,
   musicLevel: 0.8,   // the Music layer, when a track is loaded
   musicOffset: 0,    // seconds from the start of the music to the first sample of the take
+  // the vocal tools: all off, so the result stays the original minus the room
+  lowCutHz: 0,           // 0 = off
+  humHz: 0,              // 0 = off, 50, 60, or 'auto' (found by detectHum)
+  deEssAmount: 0,        // 0-1
+  levelAmount: 0,        // 0-1
+  loudnessTargetDb: 0,   // 0 = off; otherwise the level of the spoken parts, in dBFS (-30 to -12)
+  roomFollow: false,     // without a measured room: a noise profile per section of a long take
+  // Tune (tune.js): pitch correction toward the notes of a key; off at amount 0
+  tuneAmount: 0,         // 0-1
+  tuneSpeed: 0.5,        // 0-1: 1 = at once, 0 = a slow glide onto the note
+  tuneKey: 'chromatic',  // 'chromatic', 'C major'…'B major' or 'C minor'…'B minor' (tune.js TUNE_KEY_NAMES)
 });
 
 const clip = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -532,7 +548,12 @@ function noiseThreshold(noise, nfft, hop, win, winSum) {
 function gateChunk(chunk, thresh, prop, kernel, nfft, hop, win, winSum) {
   const { re, im, db, frames, bins } = stftFrames(chunk, nfft, hop, win, winSum);
   const mask = new Float64Array(bins * frames);
-  for (let i = 0; i < mask.length; i++) mask[i] = (db[i] > thresh[i % bins] ? 1 : 0) * prop + (1 - prop);
+  // thresh: one threshold per frequency, or a function that fills them in for frame t
+  const row = typeof thresh === 'function' ? new Float64Array(bins) : thresh;
+  for (let t = 0; t < frames; t++) {
+    if (row !== thresh) thresh(t, row);
+    for (let k = 0; k < bins; k++) mask[t * bins + k] = (db[t * bins + k] > row[k] ? 1 : 0) * prop + (1 - prop);
+  }
   let smooth = mask;
   if (kernel) {
     // fftconvolve(mask, kernel, mode="same"): kernel rows = frequency, columns = time
@@ -585,21 +606,71 @@ function gateChunk(chunk, thresh, prop, kernel, nfft, hop, win, winSum) {
   return result;
 }
 
+/** Level (dB) of each 50 ms frame of audio. */
+function frameLevels(audio, sr) {
+  const frame = Math.max(1, Math.floor(0.05 * sr));
+  const levels = new Float64Array(Math.floor(audio.length / frame));
+  for (let f = 0; f < levels.length; f++) {
+    let e = 0;
+    for (let i = f * frame; i < (f + 1) * frame; i++) e += audio[i] * audio[i];
+    levels[f] = 10 * Math.log10(e / frame + 1e-20);
+  }
+  return levels;
+}
+
+/**
+ * A room that drifts (a fan coming on, traffic, the singer turning away): one noise threshold
+ * per `seconds` of the take, each from the pauses of its own section. A section with no pauses
+ * in it (its quietest moments are not clearly quieter than the rest: that is voice, not room)
+ * borrows from its neighbours. null when the take is too short to have two sections, or no
+ * section has pauses: then the one profile of the whole take is used, as before.
+ */
+function sectionThresholds(audio, sr, seconds, nfft, hop, win, winSum) {
+  const count = Math.round(audio.length / (seconds * sr));
+  if (!(seconds > 0) || count < 2) return null;
+  const length = audio.length / count;
+  const list = [];
+  for (let j = 0; j < count; j++) {
+    const section = audio.subarray(Math.floor(j * length), Math.floor((j + 1) * length));
+    const profile = estimateNoiseProfile(section, sr);
+    const levels = frameLevels(section, sr).sort();
+    const hasPauses = profile.length >= nfft && dbfs(profile) < levels[levels.length >> 1] - 10;
+    list.push(hasPauses ? noiseThreshold(profile, nfft, hop, win, winSum) : null);
+  }
+  if (list.every((t) => !t)) return null;
+  const nearest = (j) => {
+    for (let d = 0; d < count; d++) { if (list[j - d]) return list[j - d]; if (list[j + d]) return list[j + d]; }
+    return null;
+  };
+  const filled = list.map((t, j) => t || nearest(j));
+  /** The threshold at a sample position: between the two sections whose middles surround it. */
+  return (position, row) => {
+    const x = position / length - 0.5;
+    const j = clip(Math.floor(x), 0, count - 2);
+    const w = clip(x - j, 0, 1);
+    const a = filled[j], b = filled[j + 1];
+    for (let k = 0; k < row.length; k++) row[k] = a[k] + w * (b[k] - a[k]);
+  };
+}
+
 /**
  * Stationary spectral gating with the room profile, by `prop` (0-1).
- * Without a usable profile, it is taken from the pauses of `audio`.
+ * Without a usable profile, it is taken from the pauses of `audio`: of the whole take, or,
+ * with `followSeconds`, afresh for every so many seconds of it (see sectionThresholds).
  */
-export function denoise(audio, noise, sr, prop = DENOISE_STRENGTH, onProgress) {
+export function denoise(audio, noise, sr, prop = DENOISE_STRENGTH, onProgress, followSeconds = 0) {
   if (!audio.length) return new Float32Array(0);
   const nfft = Math.min(DENOISE_N_FFT, Math.max(64, audio.length));
   if (nfft !== DENOISE_N_FFT) return Float32Array.from(audio); // too short to matter
-  if (!noise || noise.length < nfft) noise = estimateNoiseProfile(audio, sr);
-  if (noise.length < nfft) noise = audio; // noisereduce: statistics from the take itself
   const hop = nfft >> 2;
   const win = hannPeriodic(nfft);
   let winSum = 0;
   for (let i = 0; i < nfft; i++) winSum += win[i];
-  const thresh = noiseThreshold(noise, nfft, hop, win, winSum);
+  const measured = noise && noise.length >= nfft;
+  const following = !measured && followSeconds > 0 ? sectionThresholds(audio, sr, followSeconds, nfft, hop, win, winSum) : null;
+  if (!measured) noise = estimateNoiseProfile(audio, sr);
+  if (noise.length < nfft) noise = audio; // noisereduce: statistics from the take itself
+  const thresh = following ? null : noiseThreshold(noise, nfft, hop, win, winSum);
   const nGradFreq = Math.floor(DENOISE_FREQ_SMOOTH_HZ / (sr / (nfft / 2)));
   const nGradTime = Math.floor(DENOISE_TIME_SMOOTH_MS / ((hop / sr) * 1000));
   const kernel = nGradFreq <= 1 && nGradTime <= 1 ? null : smoothingFilter(Math.max(1, nGradFreq), Math.max(1, nGradTime));
@@ -613,7 +684,8 @@ export function denoise(audio, noise, sr, prop = DENOISE_STRENGTH, onProgress) {
     const i2 = (chunks === 1 ? end : start + NR_CHUNK) + NR_PADDING;
     const padded = new Float64Array(i2 - i1);
     for (let i = Math.max(0, i1); i < Math.min(audio.length, i2); i++) padded[i - i1] = audio[i];
-    const filtered = gateChunk(padded, thresh, prop, kernel, nfft, hop, win, winSum);
+    // frame t of the chunk is centred on sample i1 + t * hop of the take
+    const filtered = gateChunk(padded, following ? (t, row) => following(i1 + t * hop, row) : thresh, prop, kernel, nfft, hop, win, winSum);
     for (let i = start; i < end; i++) out[i] = filtered[i - i1];
     if (onProgress) onProgress((c + 1) / chunks);
   }
@@ -742,17 +814,301 @@ export function reverb(audio, sr, amount, seconds) {
 }
 
 // ---------------------------------------------------------------------------
+// Vocal tools for basic equipment: low cut, hum removal, de-esser. Each is off at 0 (the
+// input array itself comes back) and none delays the audio: the recursive filters run
+// forwards and then backwards, which cancels their phase shift.
+// ---------------------------------------------------------------------------
+/** One biquad over x in place (Float32Array), forwards or backwards. c: [b0, b1, b2, a1, a2]. */
+function biquadInPlace(x, [b0, b1, b2, a1, a2], backwards) {
+  let z1 = 0, z2 = 0;
+  const n = x.length;
+  for (let k = 0; k < n; k++) {
+    const i = backwards ? n - 1 - k : k;
+    const u = x[i];
+    const v = b0 * u + z1;
+    z1 = b1 * u - a1 * v + z2;
+    z2 = b2 * u - a2 * v;
+    x[i] = v;
+  }
+}
+
+/** Zero-phase filtering in place: every section forwards, then every section backwards. */
+function zeroPhase(x, sections) {
+  for (const c of sections) biquadInPlace(x, c, false);
+  for (const c of sections) biquadInPlace(x, c, true);
+  return x;
+}
+
+/** Remove rumble below `hz` (handling noise, traffic, a desk being knocked). 24 dB per
+ *  octave and 6 dB down at `hz`; 0 turns it off. */
+export function lowCut(audio, sr, hz) {
+  if (!(hz > 0) || !audio.length) return audio;
+  const k = Math.tan((Math.PI * Math.min(hz, 0.45 * sr)) / sr);
+  const norm = 1 / (1 + Math.SQRT2 * k + k * k);
+  const highpass = [norm, -2 * norm, norm, 2 * (k * k - 1) * norm, (1 - Math.SQRT2 * k + k * k) * norm];
+  return zeroPhase(Float32Array.from(audio), [highpass]);
+}
+
+const HUM_HARMONICS = 8;       // 50 Hz: up to 400 Hz; 60 Hz: up to 480 Hz
+const HUM_WIDTH_HZ = 2;        // each notch is this wide (3 dB points of one pass)
+const HUM_LINE_DB = 8;         // a mains line is there when it stands this far above its surroundings,
+const HUM_MIN_DB = 12;         // and it is hum when two of the first three do, by this much on average
+const HUM_SEGMENTS = 24;       // parts of the take that are looked at
+
+/** Notch out mains hum at `hz` (50 or 60) and its harmonics; 0 turns it off. The notches are
+ *  2 Hz wide, so the voice between them is left alone (a note held exactly on a notch is not).
+ *  `harmonics` says which multiples to notch (detectHum finds the ones that are there);
+ *  without it, the first eight. */
+export function removeHum(audio, sr, hz, harmonics) {
+  if (!(hz > 0) || !audio.length) return audio;
+  if (!harmonics?.length) harmonics = Array.from({ length: HUM_HARMONICS }, (_, i) => i + 1);
+  const sections = [];
+  for (const h of harmonics) {
+    if (h * hz >= 0.45 * sr) continue;
+    const w = (2 * Math.PI * h * hz) / sr;
+    const alpha = Math.sin(w) / (2 * ((h * hz) / HUM_WIDTH_HZ));
+    const a0 = 1 + alpha;
+    sections.push([1 / a0, (-2 * Math.cos(w)) / a0, 1 / a0, (-2 * Math.cos(w)) / a0, (1 - alpha) / a0]);
+  }
+  return zeroPhase(Float32Array.from(audio), sections);
+}
+
+/**
+ * Is there mains hum in this recording, and is it 50 or 60 Hz? Hum is a line that sits at
+ * exactly the same frequency for the whole take; a voice comes and goes, and when it does
+ * sit on a mains pitch its overtones fall on every second or third mains harmonic only. So:
+ * the level of each mains harmonic and of what surrounds it in a number of segments, each
+ * taken where it is lowest (where the voice is out of the way), and hum only if two of the
+ * first three harmonics stand out.
+ * Returns {hz: 0 | 50 | 60, db: how far the hum stands out, harmonics: the multiples present}.
+ */
+export function detectHum(audio, sr) {
+  const none = { hz: 0, db: 0, harmonics: [] };
+  const nfft = nextPow2(sr); // a bin is under 1 Hz wide
+  if (audio.length < nfft / 2 || sr < 1000) return none;
+  const count = Math.max(1, Math.min(HUM_SEGMENTS, Math.floor(audio.length / nfft)));
+  const win = hannPeriodic(nfft);
+  const re = new Float64Array(nfft);
+  const im = new Float64Array(nfft);
+  const binHz = sr / nfft;
+  const lists = () => Array.from({ length: HUM_HARMONICS }, () => ({ line: [], around: [] }));
+  const seen = { 50: lists(), 60: lists() }; // [harmonic - 1]: power per segment
+  for (let seg = 0; seg < count; seg++) {
+    const start = count === 1 ? 0 : Math.floor((seg * (audio.length - nfft)) / (count - 1));
+    im.fill(0);
+    let energy = 0;
+    for (let i = 0; i < nfft; i++) {
+      const v = start + i < audio.length ? audio[start + i] : 0;
+      re[i] = v * win[i];
+      energy += v * v;
+    }
+    if (energy <= 0) continue; // digital silence says nothing
+    fft(re, im);
+    const power = (bin) => re[bin] * re[bin] + im[bin] * im[bin];
+    for (const hz of [50, 60]) {
+      for (let h = 1; h <= HUM_HARMONICS; h++) {
+        const centre = (h * hz) / binHz;
+        if (centre + 9 / binHz >= nfft / 2) continue;
+        let line = 0;
+        for (let b = Math.floor(centre - 1 / binHz); b <= Math.ceil(centre + 1 / binHz); b++) line = Math.max(line, power(b));
+        // what is around it: 3 to 9 Hz away on both sides (the other mains frequency is 10 Hz away)
+        const around = [];
+        for (let b = Math.round(centre - 9 / binHz); b <= Math.round(centre + 9 / binHz); b++) {
+          if (b > 0 && Math.abs(b - centre) * binHz >= 3) around.push(power(b));
+        }
+        around.sort((x, y) => x - y);
+        seen[hz][h - 1].line.push(line);
+        seen[hz][h - 1].around.push(around[around.length >> 1]);
+      }
+    }
+  }
+  // a low level of each: hum is in every segment, the voice is not
+  const low = (list) => (list.length ? list.slice().sort((x, y) => x - y)[Math.floor((list.length - 1) * 0.2)] : 0);
+  const found = [50, 60].map((hz) => {
+    const each = seen[hz].map(({ line, around }) => clip(10 * Math.log10((low(line) + 1e-30) / (low(around) + 1e-30)), 0, 40));
+    const present = each.flatMap((d, i) => (d >= HUM_LINE_DB ? [i + 1] : []));
+    const first = present.filter((h) => h <= 3);
+    const db = first.length >= 2 ? first.reduce((sum, h) => sum + each[h - 1], 0) / first.length : 0;
+    // the first three are notched whenever there is hum: one of them can hide under the voice
+    // here and still be heard in every pause
+    return { hz, db, harmonics: [...new Set([1, 2, 3, ...present])].sort((a, b) => a - b) };
+  });
+  const best = found[0].db >= found[1].db ? found[0] : found[1];
+  return best.db >= HUM_MIN_DB ? best : none;
+}
+
+const ESS_BAND = [5000, 11000];  // where "s", "sh" and "ch" are loudest
+const ESS_MAX_DB = 12;           // what amount 1 takes off an ess
+const ESS_RATIO_DB = -10;        // an ess: this much of a moment's energy is in the band
+const ESS_KNEE_DB = 6;           // full reduction this far above that
+const ESS_FLOOR_DB = -60;        // quieter than this is not an ess
+const ESS_FRAME_S = 0.004, ESS_RELEASE_S = 0.03;
+
+/** Turn harsh esses down: by up to 12 dB x `amount` (0-1), only while the sibilance band
+ *  carries most of the sound, and only inside that band. Vowels are not touched. */
+export function deEss(audio, sr, amount) {
+  amount = clip(amount, 0, 1);
+  const top = Math.min(ESS_BAND[1], 0.45 * sr);
+  if (amount <= 0 || top < ESS_BAND[0] * 1.3 || audio.length < 65) return audio;
+  const band = bandFilter(audio, sr, [ESS_BAND[0], top]);
+  const frame = Math.max(1, Math.floor(ESS_FRAME_S * sr));
+  const count = Math.max(1, Math.ceil(audio.length / frame));
+  const wanted = new Float64Array(count); // reduction in dB, 0 or negative
+  let any = false;
+  for (let f = 0; f < count; f++) {
+    let eb = 0, ea = 0;
+    const end = Math.min(audio.length, (f + 1) * frame);
+    for (let i = f * frame; i < end; i++) { eb += band[i] * band[i]; ea += audio[i] * audio[i]; }
+    if (10 * Math.log10(eb / frame + 1e-20) < ESS_FLOOR_DB) continue;
+    const over = 10 * Math.log10((eb + 1e-20) / (ea + 1e-20)) - ESS_RATIO_DB;
+    if (over > 0) { wanted[f] = -ESS_MAX_DB * amount * clip(over / ESS_KNEE_DB, 0, 1); any = true; }
+  }
+  if (!any) return audio;
+  // down at once (and a frame early), back up gently
+  const release = Math.exp(-ESS_FRAME_S / ESS_RELEASE_S);
+  const smooth = new Float64Array(count);
+  let current = 0;
+  for (let f = 0; f < count; f++) {
+    const target = Math.min(wanted[f], f + 1 < count ? wanted[f + 1] : 0);
+    current = target < current ? target : target + (current - target) * release;
+    smooth[f] = current;
+  }
+  const out = new Float32Array(audio.length);
+  for (let i = 0; i < audio.length; i++) {
+    const pos = (i - 0.5 * frame) / frame;
+    let g;
+    if (pos <= 0) g = smooth[0];
+    else if (pos >= count - 1) g = smooth[count - 1];
+    else { const f = Math.floor(pos); g = smooth[f] + (smooth[f + 1] - smooth[f]) * (pos - f); }
+    out[i] = audio[i] - band[i] * (1 - 10 ** (g / 20));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Leveller and loudness target
+// ---------------------------------------------------------------------------
+const LEVEL_FRAME_S = 0.01;
+const LEVEL_WINDOW_S = 0.4;     // the level of a phrase: what is spoken within this time either side
+const LEVEL_SMOOTH_S = 0.15;    // how fast the gain may move
+const LEVEL_MAX_DB = 12;        // the most a phrase is moved
+const SPEECH_RANGE_DB = 30;     // spoken: within this of the loud moments of the take
+const SPEECH_FLOOR = 10 ** (-70 / 10);
+const PEAK_TARGET = 10 ** (-1 / 20); // matchLoudness never raises a peak above -1 dBFS
+
+/** Power of each 10 ms frame, and which frames are spoken (not pause, not room). */
+function spokenFrames(audio, sr) {
+  const frame = Math.max(1, Math.floor(LEVEL_FRAME_S * sr));
+  const count = Math.max(1, Math.ceil(audio.length / frame));
+  const power = new Float64Array(count);
+  for (let f = 0; f < count; f++) {
+    let e = 0;
+    const end = Math.min(audio.length, (f + 1) * frame);
+    for (let i = f * frame; i < end; i++) e += audio[i] * audio[i];
+    power[f] = e / frame;
+  }
+  const loud = Float64Array.from(power).sort()[Math.floor((count - 1) * 0.95)];
+  const floor = Math.max(SPEECH_FLOOR, loud * 10 ** (-SPEECH_RANGE_DB / 10));
+  const spoken = new Uint8Array(count);
+  let sum = 0, n = 0;
+  for (let f = 0; f < count; f++) if (power[f] >= floor) { spoken[f] = 1; sum += power[f]; n++; }
+  return { frame, count, power, spoken, mean: n ? sum / n : 0 };
+}
+
+/** RMS level (dBFS) of the spoken parts of a take: pauses and silence do not count.
+ *  The same measure as the desktop app's loudness target. */
+export function speechLevel(audio, sr) {
+  if (!audio.length) return -120;
+  return 10 * Math.log10(spokenFrames(audio, sr).mean + 1e-12);
+}
+
+/**
+ * Even out a voice that moves closer to and further from the microphone: each phrase is
+ * moved towards the level of the take as a whole, all the way at amount 1, half way at 0.5,
+ * never by more than 12 dB. One slow gain: it follows phrases, not syllables, and a pause
+ * keeps the gain of the phrase before it, so the room is not pumped up in the gaps.
+ */
+export function leveller(audio, sr, amount) {
+  amount = clip(amount, 0, 1);
+  if (amount <= 0 || audio.length < 0.2 * sr) return audio;
+  const { frame, count, power, spoken, mean } = spokenFrames(audio, sr);
+  if (!(mean > 0)) return audio;
+  // level around each frame: the spoken frames within the window (running sums)
+  const sumP = new Float64Array(count + 1), sumN = new Float64Array(count + 1);
+  for (let f = 0; f < count; f++) { sumP[f + 1] = sumP[f] + (spoken[f] ? power[f] : 0); sumN[f + 1] = sumN[f] + spoken[f]; }
+  const half = Math.max(1, Math.round(LEVEL_WINDOW_S / LEVEL_FRAME_S));
+  const gain = new Float64Array(count); // dB
+  let last = NaN;
+  for (let f = 0; f < count; f++) {
+    const a = Math.max(0, f - half), b = Math.min(count, f + half + 1);
+    const n = sumN[b] - sumN[a];
+    if (spoken[f] && n >= half / 4) last = clip(amount * 10 * Math.log10(mean / ((sumP[b] - sumP[a]) / n)), -LEVEL_MAX_DB, LEVEL_MAX_DB);
+    gain[f] = last; // a pause keeps the gain of the phrase before it
+  }
+  let first = 0;
+  while (first < count && Number.isNaN(gain[first])) first++;
+  if (first === count) return audio;
+  gain.fill(gain[first], 0, first);
+  // smooth, forwards and backwards (no lag)
+  const coeff = Math.exp(-LEVEL_FRAME_S / LEVEL_SMOOTH_S);
+  for (let f = 1; f < count; f++) gain[f] += (gain[f - 1] - gain[f]) * coeff;
+  for (let f = count - 2; f >= 0; f--) gain[f] += (gain[f + 1] - gain[f]) * coeff;
+  const out = new Float32Array(audio.length);
+  for (let i = 0; i < audio.length; i++) {
+    const pos = (i - 0.5 * frame) / frame;
+    let g;
+    if (pos <= 0) g = gain[0];
+    else if (pos >= count - 1) g = gain[count - 1];
+    else { const f = Math.floor(pos); g = gain[f] + (gain[f + 1] - gain[f]) * (pos - f); }
+    out[i] = audio[i] * 10 ** (g / 20);
+  }
+  return out;
+}
+
+/**
+ * Bring the spoken parts to `targetDb` dBFS (0 = off). One gain for the whole take, so
+ * nothing about the performance changes. It stops where the loudest peak would pass
+ * -1 dBFS: `shortDb` says how far below the target that left it (use the leveller, or a
+ * lower target). Returns {audio, gainDb, shortDb}.
+ */
+export function matchLoudness(audio, sr, targetDb) {
+  if (!(targetDb < 0) || !audio.length) return { audio, gainDb: 0, shortDb: 0 };
+  const level = speechLevel(audio, sr);
+  if (level < -100) return { audio, gainDb: 0, shortDb: 0 }; // silence
+  let peak = 0;
+  for (let i = 0; i < audio.length; i++) peak = Math.max(peak, Math.abs(audio[i]));
+  const wanted = targetDb - level;
+  const gainDb = Math.min(wanted, 20 * Math.log10(PEAK_TARGET / peak));
+  const g = 10 ** (gainDb / 20);
+  const out = new Float32Array(audio.length);
+  for (let i = 0; i < audio.length; i++) out[i] = audio[i] * g;
+  return { audio: out, gainDb, shortDb: wanted - gainDb };
+}
+
+// ---------------------------------------------------------------------------
 // The mixer
 // ---------------------------------------------------------------------------
 export class Mixer {
-  constructor(original, sr) {
-    this.original = Float32Array.from(original);
+  /** `adopt`: keep the caller's Float32Array instead of copying it. For a caller that owns the
+   *  array and gives it up, as the worker does with its own clone of the take: a second copy of
+   *  a long take is memory a phone does not have. The Mixer never writes to the take, but
+   *  render() and layer() may hand back the very same array (nothing to remove, a full band). */
+  constructor(original, sr, { adopt = false } = {}) {
+    this.original = adopt && original instanceof Float32Array ? original : Float32Array.from(original);
     this.sr = sr;
     this.room = null;
     this.reference = null;
     this.music = null; // [left, right|null] at this.sr
     this.cache = null; // {key, audio}: one entry, takes can be minutes long
     this.profile = null;
+    this.foundHum = null; // detectHum of this take, once asked for
+    this.tuneCache = null; // {key, audio}: the tuned take, kept while nothing that feeds Tune changes
+  }
+
+  /** The mains hum of this take ({hz, db, harmonics}); looked for once. */
+  get hum() {
+    if (!this.foundHum) this.foundHum = detectHum(this.original, this.sr);
+    return this.foundHum;
   }
 
   setMusic(music) {
@@ -763,6 +1119,7 @@ export class Mixer {
   setRoom(room) {
     this.room = room && room.length ? Float32Array.from(room) : null;
     this.cache = null;
+    this.tuneCache = null;
     this.profile = null;
   }
 
@@ -776,12 +1133,14 @@ export class Mixer {
     return this.profile;
   }
 
-  cleaned(amount, band, onProgress) {
+  cleaned(amount, band, onProgress, follow = false) {
     amount = clip(amount, 0, 1);
     if (amount <= 0) return this.original;
-    const key = Math.round(amount * 1000);
+    // a measured room is used as it is; only a room estimated from the pauses can follow the take
+    const followSeconds = follow && !this.room ? ROOM_SECTION_SECONDS : 0;
+    const key = `${Math.round(amount * 1000)}:${followSeconds}`;
     if (!this.cache || this.cache.key !== key) {
-      this.cache = { key, audio: denoise(this.original, this.roomProfile, this.sr, amount, onProgress) };
+      this.cache = { key, audio: denoise(this.original, this.room, this.sr, amount, onProgress, followSeconds) };
     }
     const cleaned = this.cache.audio;
     if (bandIsFull(band, this.sr)) return cleaned;
@@ -793,15 +1152,47 @@ export class Mixer {
     return out;
   }
 
+  /** One layer as the render mixes it ('original' or 'cleaned'), for listening to it alone.
+   *  May be one of the mixer's own arrays: copy before handing it to anyone else. */
+  layer(key, s) {
+    if (key === 'original') return bandFilter(this.original, this.sr, s.originalBand);
+    if (key === 'cleaned') return bandFilter(this.cleaned(s.roomAmount, s.roomBand, undefined, s.roomFollow), this.sr, s.cleanedBand);
+    throw new Error(`no such layer: ${key}`);
+  }
+
+  /** Tune on the mix so far. Tracking and shifting a long take is slow, so the result is kept,
+   *  keyed by every setting that feeds this point (the room itself: setRoom drops it). It may
+   *  come back from render() as it is: copy before handing it to anyone else (worker.js mine). */
+  tuned(mix, s) {
+    if (!(s.tuneAmount > 0)) return mix;
+    const key = JSON.stringify([s.roomAmount, s.roomBand, s.roomFollow, s.originalLevel, s.originalBand,
+      s.cleanedLevel, s.cleanedBand, s.lowCutHz, s.humHz, s.tuneAmount, s.tuneSpeed, s.tuneKey]);
+    if (!this.tuneCache || this.tuneCache.key !== key) {
+      this.tuneCache = { key, audio: tune(mix, this.sr, { amount: s.tuneAmount, speed: s.tuneSpeed, key: s.tuneKey }) };
+    }
+    return this.tuneCache.audio;
+  }
+
   render(s, { withSpectra = true, onProgress } = {}) {
     const sr = this.sr;
-    const cleaned = this.cleaned(s.roomAmount, s.roomBand, onProgress);
+    const cleaned = this.cleaned(s.roomAmount, s.roomBand, onProgress, s.roomFollow);
     const originalPart = bandFilter(this.original, sr, s.originalBand);
     const cleanedPart = bandFilter(cleaned, sr, s.cleanedBand);
     let mix = new Float32Array(this.original.length);
     for (let i = 0; i < mix.length; i++) mix[i] = s.originalLevel * originalPart[i] + s.cleanedLevel * cleanedPart[i];
+    // the vocal tools (each a no-op when off): what the microphone added comes out first, then
+    // the gate, then the voice itself is shaped. The loudness target sets the level and the
+    // volume trims from there.
+    mix = lowCut(mix, sr, s.lowCutHz || 0);
+    const hum = s.humHz === 'auto' ? this.hum : { hz: Number(s.humHz) || 0 };
+    mix = removeHum(mix, sr, hum.hz, hum.harmonics);
+    mix = this.tuned(mix, s);
     mix = gate(mix, sr, s.gateThresholdDb, s.gateReductionDb);
+    mix = deEss(mix, sr, s.deEssAmount || 0);
+    mix = leveller(mix, sr, s.levelAmount || 0);
     mix = applyReference(mix, this.reference, sr, s.referenceAmount, s.referenceBand);
+    const matched = matchLoudness(mix, sr, s.loudnessTargetDb || 0);
+    mix = matched.audio;
     const g = 10 ** (s.outputGainDb / 20);
     if (g !== 1) { mix = Float32Array.from(mix); for (let i = 0; i < mix.length; i++) mix[i] *= g; }
     mix = reverb(mix, sr, s.reverbAmount, s.reverbSeconds);
@@ -817,7 +1208,9 @@ export class Mixer {
       ({ audio: output, limited } = softLimit(mix));
       channels = [output];
     }
-    const result = { original: originalPart, cleaned: cleanedPart, output, channels, sr, limited, spectra: {} };
+    const result = { original: originalPart, cleaned: cleanedPart, output, channels, sr, limited, spectra: {},
+      hum: hum.hz, // what was notched: 0, 50 or 60
+      loudness: s.loudnessTargetDb < 0 ? { gainDb: matched.gainDb, shortDb: matched.shortDb } : null };
     if (withSpectra) {
       result.spectra.room = smoothSpectrum(this.roomProfile, sr);
       result.spectra.original = smoothSpectrum(originalPart, sr);

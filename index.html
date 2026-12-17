@@ -53,31 +53,24 @@
       </div>
     </section>
 
+    <section class="card" id="portrait-card">
+      <details id="portrait-box">
+        <summary>Voice portrait <span id="portrait-note" class="muted"></span></summary>
+        <canvas id="portrait" role="img" aria-label="The take over time: how loud each pitch is, with the sung note drawn over it"></canvas>
+        <div class="legend">
+          <span><i style="background:var(--reference)"></i>Pitch</span>
+          <span><i style="background:var(--cleaned)"></i>Original − Room: brighter is louder</span>
+        </div>
+        <dl id="portrait-facts" class="facts"></dl>
+        <ul id="portrait-verdicts" class="verdicts"></ul>
+        <p id="portrait-status" class="muted small"></p>
+      </details>
+    </section>
+
     <section class="card" id="layers"></section>
 
     <section class="card" id="polish">
       <h2>Polish</h2>
-    </section>
-
-    <section class="card" id="transcript-card">
-      <h2>Transcript</h2>
-      <div class="row">
-        <button id="transcribe">Transcribe</button>
-        <label class="lang muted small">Language
-          <select id="language" aria-label="Language of the take"></select>
-        </label>
-        <label class="lang muted small">Quality
-          <select id="quality" aria-label="Transcript quality: Fast or Accurate (bigger download, slower)"></select>
-        </label>
-      </div>
-      <p id="transcript-status" class="muted small"></p>
-      <textarea id="transcript" rows="6" placeholder="Transcribe a take to see its text here."></textarea>
-      <div class="row">
-        <button id="copy-transcript" class="flat">Copy</button>
-        <button id="save-transcript" class="flat">Save</button>
-        <button id="share-transcript" class="flat">Share</button>
-        <span class="muted small grow">Runs on this phone; nothing is uploaded.</span>
-      </div>
     </section>
 
     <p id="status" class="status muted">Record a take or open a file to start.</p>
